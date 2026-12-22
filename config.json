@@ -1,0 +1,119 @@
+{
+  "timezone": "Asia/Shanghai",
+  "db_path": "data/stock_monitor.db",
+  "log_path": "logs/stock_monitor.log",
+  "candidate_slots": [
+    "09:30",
+    "10:00",
+    "10:30",
+    "11:30",
+    "12:00",
+    "13:00",
+    "14:00",
+    "15:00",
+    "15:30"
+  ],
+  "tier_schedules": {
+    "1": ["12:00"],
+    "2": ["10:00", "12:00", "15:00"],
+    "3": ["09:30", "10:30", "11:30", "13:00", "14:00", "15:00", "15:30"]
+  },
+  "close_check_slots": ["15:00", "15:30"],
+  "daily_summary_slot": "15:00",
+  "downgrade_buffer_pct": 0.02,
+  "consecutive_close_days_required": 2,
+  "trigger_tier_on_intraday_low": false,
+  "bark": {
+    "enabled_env": "BARK_ENABLED",
+    "server_url_env": "BARK_SERVER_URL",
+    "key_env": "BARK_KEY",
+    "group": "StockMonitor",
+    "timeout_seconds": 8
+  },
+  "data_sources": {
+    "primary": "eastmoney",
+    "backup": "sina",
+    "timeout_seconds": 8,
+    "retries_per_source": 1,
+    "consecutive_failure_alert_threshold": 3
+  },
+  "sse_holidays": {
+    "2026": [
+      "2026-01-01",
+      "2026-01-02",
+      "2026-02-16",
+      "2026-02-17",
+      "2026-02-18",
+      "2026-02-19",
+      "2026-02-20",
+      "2026-02-23",
+      "2026-04-06",
+      "2026-05-01",
+      "2026-05-04",
+      "2026-05-05",
+      "2026-06-19",
+      "2026-09-25",
+      "2026-10-01",
+      "2026-10-02",
+      "2026-10-05",
+      "2026-10-06",
+      "2026-10-07"
+    ],
+    "2027": [
+      "2027-01-01"
+    ]
+  },
+  "stocks": [
+    {
+      "code": "601088.SH",
+      "name": "中国神华",
+      "eastmoney_secid": "1.601088",
+      "sina_symbol": "sh601088",
+      "fair_low": 42.0,
+      "fair_high": 46.0,
+      "fair_mid": 44.0,
+      "buy_low": 35.0,
+      "buy_high": 39.0,
+      "pe_mos15": 36.98,
+      "focus_price": 37.0,
+      "eps_2027e": 3.0,
+      "fair_pe_low": 14,
+      "fair_pe_high": 15,
+      "initial_tier": 1
+    },
+    {
+      "code": "600900.SH",
+      "name": "长江电力",
+      "eastmoney_secid": "1.600900",
+      "sina_symbol": "sh600900",
+      "fair_low": 26.0,
+      "fair_high": 29.0,
+      "fair_mid": 27.5,
+      "buy_low": 22.0,
+      "buy_high": 24.0,
+      "pe_mos15": 23.58,
+      "focus_price": 23.0,
+      "eps_2027e": 1.46,
+      "fair_pe_low": 18,
+      "fair_pe_high": 20,
+      "initial_tier": 1
+    },
+    {
+      "code": "600177.SH",
+      "name": "雅戈尔",
+      "eastmoney_secid": "1.600177",
+      "sina_symbol": "sh600177",
+      "fair_low": 7.6,
+      "fair_high": 9.12,
+      "fair_mid": 8.36,
+      "buy_low": 7.0,
+      "buy_high": 7.5,
+      "pe_mos15": 7.11,
+      "focus_price": 7.2,
+      "eps_2027e": 0.76,
+      "fair_pe_low": 10,
+      "fair_pe_high": 12,
+      "initial_tier": 1
+    }
+  ]
+}

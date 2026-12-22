@@ -1,0 +1,19 @@
+# Local secrets & environment variables
+.env
+.env.*
+!.env.example
+
+# Runtime state & logs (SQLite DB and log files)
+data/
+logs/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+
+# OS files
+.DS_Store

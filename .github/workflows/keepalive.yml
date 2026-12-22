@@ -1,0 +1,58 @@
+name: Workflow Keep-Alive
+
+on:
+  schedule:
+    # Twice a month (1st & 15th at 00:15 UTC / 08:15 Asia/Shanghai):
+    # refreshes GitHub Actions workflow timers & keeps default branch active well within 60 days.
+    - cron: '15 0 1,15 * *'
+
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry-run mode (read-only check; no API write or git commit)'
+        required: false
+        default: true
+        type: boolean
+      force_empty_commit:
+        description: 'Force creating an empty keep-alive commit even if < 45 days since last commit'
+        required: false
+        default: false
+        type: boolean
+      force_enable_manual:
+        description: 'Also re-enable a workflow that was manually disabled (disabled_manually)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: a-share-value-monitor-keepalive
+  cancel-in-progress: false
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: true
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Refresh workflows and check default branch keep-alive
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+          FORCE_EMPTY_COMMIT: ${{ github.event_name == 'workflow_dispatch' && inputs.force_empty_commit }}
+          FORCE_ENABLE_MANUAL: ${{ github.event_name == 'workflow_dispatch' && inputs.force_enable_manual }}
+        run: python3 keepalive.py

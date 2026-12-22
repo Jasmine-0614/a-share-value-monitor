@@ -1,0 +1,105 @@
+name: A-Share Value Monitor
+
+on:
+  schedule:
+    # Asia/Shanghai (UTC+8, no DST) Mon-Fri slots -> UTC Mon-Fri (same calendar weekday).
+    # Each slot uses an independent UTC cron so github.event.schedule maps 1-to-1 to the original slot.
+    - cron: '30 1 * * 1-5' # 09:30 Asia/Shanghai (Tier 3)
+    - cron: '0 2 * * 1-5'  # 10:00 Asia/Shanghai (Tier 2)
+    - cron: '30 2 * * 1-5' # 10:30 Asia/Shanghai (Tier 3)
+    - cron: '30 3 * * 1-5' # 11:30 Asia/Shanghai (Tier 3)
+    - cron: '0 4 * * 1-5'  # 12:00 Asia/Shanghai (Tier 1, 2)
+    - cron: '0 5 * * 1-5'  # 13:00 Asia/Shanghai (Tier 3)
+    - cron: '0 6 * * 1-5'  # 14:00 Asia/Shanghai (Tier 3)
+    - cron: '0 7 * * 1-5'  # 15:00 Asia/Shanghai (Tier 2, 3 + close check + daily summary)
+    - cron: '30 7 * * 1-5' # 15:30 Asia/Shanghai (Tier 3 close verification only)
+
+  workflow_dispatch:
+    inputs:
+      slot:
+        description: 'Beijing (Asia/Shanghai) slot HH:MM'
+        required: true
+        default: '12:00'
+        type: choice
+        options:
+          - '09:30'
+          - '10:00'
+          - '10:30'
+          - '11:30'
+          - '12:00'
+          - '13:00'
+          - '14:00'
+          - '15:00'
+          - '15:30'
+      date:
+        description: 'Optional Beijing trade date YYYY-MM-DD (empty = today CST)'
+        required: false
+        default: ''
+        type: string
+      dry_run:
+        description: 'Dry-run mode (no notifications, no real state writes or branch push)'
+        required: false
+        default: true
+        type: boolean
+      force_rerun:
+        description: 'Allow re-running an already completed slot (workflow_dispatch only)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: a-share-value-monitor-state
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: true
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Restore state from private monitor-state branch
+        id: restore
+        run: python3 gha_runner.py state-restore --remote origin --branch monitor-state --data-dir data
+
+      - name: Run A-share value monitor
+        id: run_monitor
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_EVENT_SCHEDULE: ${{ github.event.schedule }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          MANUAL_SLOT: ${{ inputs.slot }}
+          MANUAL_DATE: ${{ inputs.date }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+          FORCE_RERUN: ${{ github.event_name == 'workflow_dispatch' && inputs.force_rerun }}
+          BARK_ENABLED: ${{ vars.BARK_ENABLED || 'false' }}
+          BARK_SERVER_URL: ${{ vars.BARK_SERVER_URL || 'https://api.day.app' }}
+          BARK_KEY: ${{ secrets.BARK_KEY }}
+        run: python3 gha_runner.py run
+
+      - name: Persist updated state to private monitor-state branch
+        if: always() && steps.restore.outcome == 'success' && !(github.event_name == 'workflow_dispatch' && inputs.dry_run)
+        env:
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: python3 gha_runner.py state-save --remote origin --branch monitor-state --data-dir data --dry-run "$DRY_RUN"
+
+      - name: Upload run log artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: monitor-log-${{ github.run_id }}
+          path: logs/stock_monitor.log
+          retention-days: 14
+          if-no-files-found: ignore

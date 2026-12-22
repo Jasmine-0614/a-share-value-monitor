@@ -1,0 +1,4 @@
+# 本项目采用纯 Python 3.9+ 标准库实现（零第三方运行时依赖）
+# 需要系统自带：urllib / sqlite3 / json / zoneinfo / datetime / unittest
+# 若在极简容器缺少 tzdata（ZoneInfo("Asia/Shanghai") 报错），可按需取消下行注释：
+# tzdata>=2024.1
