@@ -59,12 +59,20 @@ class TestGhaRunnerAndWorkflow(unittest.TestCase):
         # Isolate environment variables so local shell/VM env never leaks into tests.
         self._saved_env = {
             k: os.environ.get(k)
-            for k in ("BARK_ENABLED", "BARK_SERVER_URL", "BARK_KEY", "GITHUB_STEP_SUMMARY")
+            for k in (
+                "BARK_ENABLED",
+                "BARK_SERVER_URL",
+                "BARK_KEY",
+                "BARK_URL_2",
+                "BARK_SERVER_URL_2",
+                "BARK_EXTRA_URLS",
+                "GITHUB_STEP_SUMMARY",
+            )
         }
         os.environ["BARK_ENABLED"] = "false"
         os.environ["BARK_SERVER_URL"] = "https://mock-bark.local"
-        os.environ.pop("BARK_KEY", None)
-        os.environ.pop("GITHUB_STEP_SUMMARY", None)
+        for k in ("BARK_KEY", "BARK_URL_2", "BARK_SERVER_URL_2", "BARK_EXTRA_URLS", "GITHUB_STEP_SUMMARY"):
+            os.environ.pop(k, None)
 
     def _offline_calendar(self, day: dt.date, now_bj: dt.datetime) -> trading_calendar.TradingDayResult:
         return trading_calendar.resolve_trading_day(
@@ -125,6 +133,7 @@ class TestGhaRunnerAndWorkflow(unittest.TestCase):
         self.assertIn("permissions:\n  contents: write", wf_text)
         self.assertIn("cancel-in-progress: false", wf_text)
         self.assertIn("GITHUB_EVENT_SCHEDULE: ${{ github.event.schedule }}", wf_text)
+        self.assertIn("BARK_URL_2: ${{ secrets.BARK_URL_2 }}", wf_text)
         self.assertIn("steps.restore.outcome == 'success'", wf_text)
         self.assertIn("!(github.event_name == 'workflow_dispatch' && inputs.dry_run)", wf_text)
 
@@ -151,51 +160,64 @@ class TestGhaRunnerAndWorkflow(unittest.TestCase):
     # 2. Staleness, early skew, unrecognized trigger, non-trading days
     # ------------------------------------------------------------------
     def test_intraday_and_stationary_staleness_boundaries(self) -> None:
-        # Intraday 10:00 CST (02:00 UTC): 9m59s delay -> run; 10m01s delay -> stale_trigger
+        # Intraday 14:30 CST (06:30 UTC): 9m59s delay -> run; 10m01s delay -> stale_trigger
         ok_intraday = gha_runner.resolve_trigger(
             event_name="schedule",
-            schedule_expr="0 2 * * 1-5",
+            schedule_expr="30 6 * * 1-5",
             manual_slot=None,
             manual_date=None,
-            now_utc=dt.datetime(2026, 12, 22, 2, 9, 59, tzinfo=ZoneInfo("UTC")),
+            now_utc=dt.datetime(2026, 12, 22, 6, 39, 59, tzinfo=ZoneInfo("UTC")),
             config=self.config,
         )
         self.assertEqual(ok_intraday.action, "run")
-        self.assertEqual(ok_intraday.slot_hm, "10:00")
+        self.assertEqual(ok_intraday.slot_hm, "14:30")
 
         late_intraday = gha_runner.resolve_trigger(
             event_name="schedule",
-            schedule_expr="0 2 * * 1-5",
+            schedule_expr="30 6 * * 1-5",
             manual_slot=None,
             manual_date=None,
-            now_utc=dt.datetime(2026, 12, 22, 2, 10, 1, tzinfo=ZoneInfo("UTC")),
+            now_utc=dt.datetime(2026, 12, 22, 6, 40, 1, tzinfo=ZoneInfo("UTC")),
             config=self.config,
         )
         self.assertEqual(late_intraday.action, "skip")
         self.assertEqual(late_intraday.reason, "stale_trigger")
 
-        # Stationary post-close 15:00 CST (07:00 UTC): 19m59s -> run; 20m01s -> stale_trigger
-        ok_close = gha_runner.resolve_trigger(
+        # Stationary lunch-break 12:30 CST (04:30 UTC): 19m59s -> run; 20m01s -> stale_trigger
+        ok_midday = gha_runner.resolve_trigger(
             event_name="schedule",
-            schedule_expr="0 7 * * 1-5",
+            schedule_expr="30 4 * * 1-5",
             manual_slot=None,
             manual_date=None,
-            now_utc=dt.datetime(2026, 12, 22, 7, 19, 59, tzinfo=ZoneInfo("UTC")),
+            now_utc=dt.datetime(2026, 12, 22, 4, 49, 59, tzinfo=ZoneInfo("UTC")),
             config=self.config,
         )
-        self.assertEqual(ok_close.action, "run")
-        self.assertEqual(ok_close.slot_hm, "15:00")
+        self.assertEqual(ok_midday.action, "run")
+        self.assertEqual(ok_midday.slot_hm, "12:30")
 
-        late_close = gha_runner.resolve_trigger(
+        late_midday = gha_runner.resolve_trigger(
             event_name="schedule",
-            schedule_expr="0 7 * * 1-5",
+            schedule_expr="30 4 * * 1-5",
             manual_slot=None,
             manual_date=None,
-            now_utc=dt.datetime(2026, 12, 22, 7, 20, 1, tzinfo=ZoneInfo("UTC")),
+            now_utc=dt.datetime(2026, 12, 22, 4, 50, 1, tzinfo=ZoneInfo("UTC")),
             config=self.config,
         )
-        self.assertEqual(late_close.action, "skip")
-        self.assertEqual(late_close.reason, "stale_trigger")
+        self.assertEqual(late_midday.action, "skip")
+        self.assertEqual(late_midday.reason, "stale_trigger")
+
+        # Removed legacy 15:00 and 15:30 crons must be rejected as unrecognized_schedule
+        for removed_cron in ("0 7 * * 1-5", "30 7 * * 1-5"):
+            dec_removed = gha_runner.resolve_trigger(
+                event_name="schedule",
+                schedule_expr=removed_cron,
+                manual_slot=None,
+                manual_date=None,
+                now_utc=dt.datetime(2026, 12, 22, 7, 1, 0, tzinfo=ZoneInfo("UTC")),
+                config=self.config,
+            )
+            self.assertEqual(dec_removed.action, "skip")
+            self.assertEqual(dec_removed.reason, "unrecognized_schedule")
 
         # Early skew > 120s -> early_trigger
         early = gha_runner.resolve_trigger(
@@ -355,41 +377,43 @@ class TestGhaRunnerAndWorkflow(unittest.TestCase):
         self.assertIn("sqlite_quotes", res3["detail"])
         self.assertEqual(len(fetch_calls), 3)
 
-        # Run 15:00 once -> sends 1 daily summary Bark; duplicate 15:00 -> sends 0 additional Bark
-        res_1500 = gha_runner.execute_run(
+        # Run 14:30 once -> sends 1 afternoon report Bark (601088 is Tier 2); duplicate 14:30 -> 0 extra Bark
+        res_1430 = gha_runner.execute_run(
             base_dir=self.tmp_dir,
             event_name="schedule",
-            schedule_expr="0 7 * * 1-5",  # 15:00 CST
-            now_utc=dt.datetime(2026, 12, 22, 7, 3, 0, tzinfo=ZoneInfo("UTC")),
-            run_id="run-1500-1",
+            schedule_expr="30 6 * * 1-5",  # 14:30 CST
+            now_utc=dt.datetime(2026, 12, 22, 6, 33, 0, tzinfo=ZoneInfo("UTC")),
+            run_id="run-1430-1",
             fetchers={"eastmoney": fake_fetch, "sina": fake_fetch},
             calendar_checker=self._offline_calendar,
         )
-        self.assertEqual(res_1500["status"], "completed")
+        self.assertEqual(res_1430["status"], "completed")
         self.assertEqual(len(bark_calls), 1)
-        self.assertIn("StockMonitor 日报 2026-12-22", bark_calls[0]["title"])
+        self.assertIn("StockMonitor 尾盘日报 2026-12-22 14:30", bark_calls[0]["title"])
+        self.assertIn("处于合理价值区间", bark_calls[0]["body"])
+        self.assertNotIn("档位", bark_calls[0]["body"])
 
-        res_1500_dup = gha_runner.execute_run(
+        res_1430_dup = gha_runner.execute_run(
             base_dir=self.tmp_dir,
             event_name="schedule",
-            schedule_expr="0 7 * * 1-5",
-            now_utc=dt.datetime(2026, 12, 22, 7, 8, 0, tzinfo=ZoneInfo("UTC")),
-            run_id="run-1500-dup",
+            schedule_expr="30 6 * * 1-5",
+            now_utc=dt.datetime(2026, 12, 22, 6, 36, 0, tzinfo=ZoneInfo("UTC")),
+            run_id="run-1430-dup",
             fetchers={"eastmoney": fake_fetch, "sina": fake_fetch},
             calendar_checker=self._offline_calendar,
         )
-        self.assertEqual(res_1500_dup["status"], "skipped_duplicate")
+        self.assertEqual(res_1430_dup["status"], "skipped_duplicate")
         self.assertEqual(len(bark_calls), 1)
 
         # Explicit manual workflow_dispatch with force_rerun=True is allowed
         res_force = gha_runner.execute_run(
             base_dir=self.tmp_dir,
             event_name="workflow_dispatch",
-            manual_slot="15:00",
+            manual_slot="14:30",
             manual_date="2026-12-22",
             force_rerun=True,
-            now_utc=dt.datetime(2026, 12, 22, 7, 10, 0, tzinfo=ZoneInfo("UTC")),
-            run_id="run-1500-manual-force",
+            now_utc=dt.datetime(2026, 12, 22, 6, 38, 0, tzinfo=ZoneInfo("UTC")),
+            run_id="run-1430-manual-force",
             fetchers={"eastmoney": fake_fetch, "sina": fake_fetch},
             calendar_checker=self._offline_calendar,
         )
@@ -400,10 +424,12 @@ class TestGhaRunnerAndWorkflow(unittest.TestCase):
     # 4. Dry-run strict isolation (zero notifications, zero real state mutation)
     # ------------------------------------------------------------------
     def test_dry_run_sends_no_bark_and_does_not_mutate_real_db_or_state(self) -> None:
-        # Prepare existing DB and runner_state.json
+        # Prepare existing DB with Tier 2 stock and runner_state.json
         db_path = self.tmp_dir / "data" / "stock_monitor.db"
         db = monitor.StockMonitorDB(db_path)
-        db.load_or_init_states(self.config["stocks"], "2026-12-22 09:00:00")
+        states = db.load_or_init_states(self.config["stocks"], "2026-12-22 09:00:00")
+        states["601088.SH"]["current_tier"] = 2
+        db.save_state("601088.SH", states["601088.SH"], "2026-12-22 09:00:00")
         db.close()
 
         state_path = self.tmp_dir / "data" / "runner_state.json"
@@ -414,18 +440,19 @@ class TestGhaRunnerAndWorkflow(unittest.TestCase):
 
         os.environ["BARK_ENABLED"] = "true"
         os.environ["BARK_KEY"] = "FAKE_KEY_SHOULD_NOT_SEND"
+        os.environ["BARK_URL_2"] = "https://bark2.local/FAKE_KEY_2"
 
         def fail_if_called(stock, timeout):
             raise AssertionError("Fetcher must not be called in dry-run")
 
-        # 15:00 dry-run would trigger daily summary if dry-run were broken!
+        # 14:30 dry-run would fetch + trigger afternoon report if dry-run were broken!
         res = gha_runner.execute_run(
             base_dir=self.tmp_dir,
             event_name="workflow_dispatch",
-            manual_slot="15:00",
+            manual_slot="14:30",
             manual_date="2026-12-22",
             dry_run=True,
-            now_utc=dt.datetime(2026, 12, 22, 7, 1, 0, tzinfo=ZoneInfo("UTC")),
+            now_utc=dt.datetime(2026, 12, 22, 6, 31, 0, tzinfo=ZoneInfo("UTC")),
             fetchers={"eastmoney": fail_if_called, "sina": fail_if_called},
             calendar_checker=self._offline_calendar,
         )
@@ -635,21 +662,32 @@ class TestGhaRunnerAndWorkflow(unittest.TestCase):
         for m in event_msgs:
             self.assertNotIn(fake_secret, m)
 
-        # C) Bark HTTP 500 failure on 15:00 summary -> captured as warning without secret leak
+        # C) Bark HTTP 500 failure on 14:30 afternoon report (Tier 2 stock) -> warning without secret leak
+        db_tmp = monitor.StockMonitorDB(self.tmp_dir / "data" / "stock_monitor.db")
+        st_tmp = db_tmp.load_or_init_states(self.config["stocks"], "2026-12-23 14:00:00")
+        st_tmp["601088.SH"]["current_tier"] = 2
+        db_tmp.save_state("601088.SH", st_tmp["601088.SH"], "2026-12-23 14:00:00")
+        db_tmp.close()
+
+        fake_secret_2 = "SECOND_SECRET_BARK_URL_KEY_654321"
+        os.environ["BARK_URL_2"] = f"https://bark2.example.com/{fake_secret_2}"
         bark_should_fail["flag"] = True
         res_bark_err = gha_runner.execute_run(
             base_dir=self.tmp_dir,
             event_name="schedule",
-            schedule_expr="0 7 * * 1-5",  # 2026-12-23 15:00 CST
-            now_utc=dt.datetime(2026, 12, 23, 7, 1, 0, tzinfo=ZoneInfo("UTC")),
+            schedule_expr="30 6 * * 1-5",  # 2026-12-23 14:30 CST
+            now_utc=dt.datetime(2026, 12, 23, 6, 31, 0, tzinfo=ZoneInfo("UTC")),
             run_id="run-bark-err",
             fetchers={"eastmoney": backup_ok, "sina": backup_ok},
             calendar_checker=self._offline_calendar,
         )
         self.assertEqual(res_bark_err["exit_code"], 0)
         self.assertEqual(res_bark_err["status"], "completed_with_bark_warning")
-        self.assertEqual(len(res_bark_err["bark_failures"]), 1)
-        self.assertNotIn(fake_secret, res_bark_err["bark_failures"][0])
+        # 2 Bark pushes failed with HTTP 500: eastmoney recovery notice + 14:30 afternoon report
+        self.assertEqual(len(res_bark_err["bark_failures"]), 2)
+        for fail_msg in res_bark_err["bark_failures"]:
+            self.assertNotIn(fake_secret, fail_msg)
+            self.assertNotIn(fake_secret_2, fail_msg)
 
         # D) Git auth header redaction
         redacted = gha_runner._redact_git_text(f"fatal: AUTHORIZATION: basic dGVzdDp0b2tlbg== {fake_secret}")

@@ -4,15 +4,15 @@ on:
   schedule:
     # Asia/Shanghai (UTC+8, no DST) Mon-Fri slots -> UTC Mon-Fri (same calendar weekday).
     # Each slot uses an independent UTC cron so github.event.schedule maps 1-to-1 to the original slot.
-    - cron: '30 1 * * 1-5' # 09:30 Asia/Shanghai (Tier 3)
-    - cron: '0 2 * * 1-5'  # 10:00 Asia/Shanghai (Tier 2)
-    - cron: '30 2 * * 1-5' # 10:30 Asia/Shanghai (Tier 3)
-    - cron: '30 3 * * 1-5' # 11:30 Asia/Shanghai (Tier 3)
-    - cron: '0 4 * * 1-5'  # 12:00 Asia/Shanghai (Tier 1, 2)
-    - cron: '0 5 * * 1-5'  # 13:00 Asia/Shanghai (Tier 3)
-    - cron: '0 6 * * 1-5'  # 14:00 Asia/Shanghai (Tier 3)
-    - cron: '0 7 * * 1-5'  # 15:00 Asia/Shanghai (Tier 2, 3 + close check + daily summary)
-    - cron: '30 7 * * 1-5' # 15:30 Asia/Shanghai (Tier 3 close verification only)
+    - cron: '30 1 * * 1-5' # 09:30 Asia/Shanghai (低于合理价格均值)
+    - cron: '0 2 * * 1-5'  # 10:00 Asia/Shanghai (处于合理价值区间)
+    - cron: '30 2 * * 1-5' # 10:30 Asia/Shanghai (低于合理价格均值)
+    - cron: '30 3 * * 1-5' # 11:30 Asia/Shanghai (低于合理价格均值)
+    - cron: '0 4 * * 1-5'  # 12:00 Asia/Shanghai (高于/处于合理价值区间；高于合理价值区间仅 |涨跌幅|>=1% 推送)
+    - cron: '30 4 * * 1-5' # 12:30 Asia/Shanghai (午间日报：推送 12:30 前数据，仅处于/低于合理价值区间)
+    - cron: '0 5 * * 1-5'  # 13:00 Asia/Shanghai (低于合理价格均值)
+    - cron: '0 6 * * 1-5'  # 14:00 Asia/Shanghai (低于合理价格均值)
+    - cron: '30 6 * * 1-5' # 14:30 Asia/Shanghai (处于/低于合理价值区间抓数 + 收盘判定 + 尾盘日报：12:30 后余下数据)
 
   workflow_dispatch:
     inputs:
@@ -27,10 +27,10 @@ on:
           - '10:30'
           - '11:30'
           - '12:00'
+          - '12:30'
           - '13:00'
           - '14:00'
-          - '15:00'
-          - '15:30'
+          - '14:30'
       date:
         description: 'Optional Beijing trade date YYYY-MM-DD (empty = today CST)'
         required: false
@@ -87,6 +87,8 @@ jobs:
           BARK_ENABLED: ${{ vars.BARK_ENABLED || 'false' }}
           BARK_SERVER_URL: ${{ vars.BARK_SERVER_URL || 'https://api.day.app' }}
           BARK_KEY: ${{ secrets.BARK_KEY }}
+          BARK_URL_2: ${{ secrets.BARK_URL_2 }}
+          BARK_SERVER_URL_2: ${{ vars.BARK_SERVER_URL_2 || '' }}
         run: python3 gha_runner.py run
 
       - name: Persist updated state to private monitor-state branch

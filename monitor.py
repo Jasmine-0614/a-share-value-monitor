@@ -28,6 +28,55 @@ from zoneinfo import ZoneInfo
 
 BEIJING_TZ = ZoneInfo("Asia/Shanghai")
 ALERT_LEVELS = ("L1", "L2", "L3", "L4")
+TIER_LABELS: dict[int, str] = {
+    1: "高于合理价值区间",
+    2: "处于合理价值区间",
+    3: "低于合理价格均值",
+}
+
+
+def tier_label(tier: int) -> str:
+    """将内部档位编号映射为推送展示文案。"""
+    return TIER_LABELS.get(int(tier), f"未知估值状态({tier})")
+
+
+def compute_change_pct(price: float, prev_close: Optional[float]) -> Optional[float]:
+    """根据现价与昨收计算涨跌幅（百分比，保留 2 位小数）。"""
+    if prev_close is None or prev_close <= 0:
+        return None
+    return round((float(price) - float(prev_close)) / float(prev_close) * 100.0, 2)
+
+
+def format_change_pct(change_pct: Optional[float]) -> str:
+    """格式化涨跌幅展示字符串（带正负号，两位小数）。"""
+    if change_pct is None:
+        return "未知"
+    val = float(change_pct)
+    if val > 0:
+        return f"+{val:.2f}%"
+    if val < 0:
+        return f"{val:.2f}%"
+    return "0.00%"
+
+
+def _extract_secret_fragments(raw_val: str) -> list[str]:
+    """从单个或多个 Bark Key/URL 中提取待脱敏完整值与路径密钥片段。"""
+    fragments: list[str] = []
+    for item in re.split(r"[\n,;]+", raw_val):
+        s = item.strip()
+        if not s or len(s) < 4:
+            continue
+        fragments.append(s)
+        stripped = s.rstrip("/")
+        if stripped and stripped != s:
+            fragments.append(stripped)
+        if "://" in s:
+            parsed = urllib.parse.urlsplit(s)
+            for seg in parsed.path.split("/"):
+                seg = seg.strip()
+                if len(seg) >= 4:
+                    fragments.append(seg)
+    return fragments
 
 
 def mask_secrets(text: str, extra_secrets: Optional[list[str]] = None) -> str:
@@ -35,12 +84,16 @@ def mask_secrets(text: str, extra_secrets: Optional[list[str]] = None) -> str:
     if not text:
         return text
     masked = text
-    candidates = list(extra_secrets or [])
-    for env_key in ("BARK_KEY", "API_KEY", "TOKEN"):
+    candidates: list[str] = []
+    for s in extra_secrets or []:
+        if s:
+            candidates.extend(_extract_secret_fragments(s))
+    for env_key in ("BARK_KEY", "BARK_URL_2", "BARK_EXTRA_URLS", "API_KEY", "TOKEN"):
         val = os.environ.get(env_key)
-        if val and len(val) >= 4:
-            candidates.append(val)
-    for secret in candidates:
+        if val:
+            candidates.extend(_extract_secret_fragments(val))
+    # Mask longer strings first so full URLs are replaced before inner key segments.
+    for secret in sorted(set(candidates), key=len, reverse=True):
         if secret and secret in masked:
             masked = masked.replace(secret, "***REDACTED***")
     masked = re.sub(r"(://[^:/@\s]+:)([^@/\s]+)(@)", r"\1***\3", masked)
@@ -124,6 +177,7 @@ def _default_state_for_stock(stock: dict[str, Any]) -> dict[str, Any]:
         "last_close_date": None,
         "last_close_price": None,
         "last_price": None,
+        "last_change_pct": None,
         "last_price_time": None,
         "buy_zone_state": "none",  # none | in_zone | below_low
         "alerts_active": {lv: False for lv in ALERT_LEVELS},
@@ -140,6 +194,7 @@ def evaluate_price_update(
     is_close_check: bool,
     config: dict[str, Any],
     intraday_low: Optional[float] = None,
+    change_pct: Optional[float] = None,
 ) -> EvaluationResult:
     """核心状态机：单股独立升降档、跳空穿多档合并、四级预警去重与两日收盘恢复、理想买入区间即时推送。"""
     s = json.loads(json.dumps(state))
@@ -162,6 +217,7 @@ def evaluate_price_update(
     name = stock["name"]
 
     s["last_price"] = round(price, 4)
+    s["last_change_pct"] = round(float(change_pct), 2) if change_pct is not None else None
     s["last_price_time"] = timestamp_bj
 
     # 1) 盘中/监测时刻立即升档（支持跳空穿多档合并）
@@ -185,7 +241,7 @@ def evaluate_price_update(
         )
         events.append({"type": "tier_upgrade", "code": code, "from": old_tier, "to": target_tier, "message": msg})
 
-    # 2) 收盘检查：同一交易日幂等（15:30 仅核实收盘数据，不重复累加天数）
+    # 2) 收盘检查：同一交易日幂等（重复触发不累加天数）
     if is_close_check:
         prev_date = s.get("last_close_date")
         is_new_day = prev_date != trade_date
@@ -276,17 +332,21 @@ def evaluate_price_update(
 
     if new_buy_state != old_buy_state:
         s["buy_zone_state"] = new_buy_state
+        cur_val_label = tier_label(int(s["current_tier"]))
+        pct_str = format_change_pct(s.get("last_change_pct"))
         if new_buy_state == "in_zone":
             msg = (
-                f"【理想买入区间】{name}({code}) 现价 {price:.2f}元，"
-                f"已进入理想买入区间 [{buy_low:.2f}, {buy_high:.2f}]（北京时间 {timestamp_bj}）"
+                f"【处于理想买入区间】{name}({code}) 现价 {price:.2f}元（涨跌幅 {pct_str}），"
+                f"处于理想买入区间 [{buy_low:.2f}, {buy_high:.2f}]，"
+                f"当前估值：{cur_val_label}（北京时间 {timestamp_bj}）"
             )
             immediate_msgs.append(msg)
             events.append({"type": "ideal_buy_zone", "code": code, "zone": "in_zone", "message": msg})
         elif new_buy_state == "below_low":
             msg = (
-                f"【跌破理想买入下限】{name}({code}) 现价 {price:.2f}元，"
-                f"已低于下限 {buy_low:.2f}元（北京时间 {timestamp_bj}）"
+                f"【跌破理想买入区间】{name}({code}) 现价 {price:.2f}元（涨跌幅 {pct_str}），"
+                f"跌破理想买入区间（下限 {buy_low:.2f}元），"
+                f"当前估值：{cur_val_label}（北京时间 {timestamp_bj}）"
             )
             immediate_msgs.append(msg)
             events.append({"type": "ideal_buy_zone", "code": code, "zone": "below_low", "message": msg})
@@ -306,6 +366,11 @@ class QuoteResult:
     intraday_low: Optional[float]
     source: str
     quote_time: str
+    change_pct: Optional[float] = None
+
+    def __post_init__(self) -> None:
+        if self.change_pct is None:
+            self.change_pct = compute_change_pct(self.price, self.prev_close)
 
 
 class StockMonitorDB:
@@ -334,6 +399,7 @@ class StockMonitorDB:
                 price REAL NOT NULL,
                 prev_close REAL,
                 intraday_low REAL,
+                change_pct REAL,
                 source TEXT NOT NULL,
                 quote_time TEXT NOT NULL,
                 recorded_at TEXT NOT NULL
@@ -354,6 +420,10 @@ class StockMonitorDB:
             );
             """
         )
+        # Seamlessly migrate existing SQLite DBs created before change_pct was added
+        cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(quotes)").fetchall()}
+        if "change_pct" not in cols:
+            self.conn.execute("ALTER TABLE quotes ADD COLUMN change_pct REAL")
         self.conn.commit()
 
     def load_or_init_states(self, stocks: list[dict[str, Any]], now_str: str) -> dict[str, dict[str, Any]]:
@@ -383,12 +453,56 @@ class StockMonitorDB:
     def record_quote(self, trade_date: str, slot_hm: str, q: QuoteResult, now_str: str) -> None:
         self.conn.execute(
             """
-            INSERT INTO quotes (trade_date, slot_hm, code, price, prev_close, intraday_low, source, quote_time, recorded_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO quotes (trade_date, slot_hm, code, price, prev_close, intraday_low, change_pct, source, quote_time, recorded_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (trade_date, slot_hm, q.code, q.price, q.prev_close, q.intraday_low, q.source, q.quote_time, now_str),
+            (
+                trade_date,
+                slot_hm,
+                q.code,
+                q.price,
+                q.prev_close,
+                q.intraday_low,
+                q.change_pct,
+                q.source,
+                q.quote_time,
+                now_str,
+            ),
         )
         self.conn.commit()
+
+    def get_quotes_by_date_window(
+        self,
+        trade_date: str,
+        *,
+        before_slot: Optional[str] = None,
+        from_slot: Optional[str] = None,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """按交易日与时点区间查询已抓取快照（before_slot 为开区间 <，from_slot 为闭区间 >=）。"""
+        sql = "SELECT slot_hm, code, price, prev_close, change_pct, quote_time FROM quotes WHERE trade_date = ?"
+        params: list[Any] = [trade_date]
+        if before_slot is not None:
+            sql += " AND slot_hm < ?"
+            params.append(before_slot)
+        if from_slot is not None:
+            sql += " AND slot_hm >= ?"
+            params.append(from_slot)
+        sql += " ORDER BY slot_hm ASC, id ASC"
+        rows = self.conn.execute(sql, tuple(params)).fetchall()
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for r in rows:
+            pct = r["change_pct"]
+            if pct is None:
+                pct = compute_change_pct(r["price"], r["prev_close"])
+            grouped.setdefault(r["code"], []).append(
+                {
+                    "slot_hm": r["slot_hm"],
+                    "price": float(r["price"]),
+                    "change_pct": float(pct) if pct is not None else None,
+                    "quote_time": r["quote_time"],
+                }
+            )
+        return grouped
 
     def record_event(self, trade_date: str, code: Optional[str], event_type: str, message: str, now_str: str) -> None:
         self.conn.execute(
@@ -422,11 +536,11 @@ class StockMonitorDB:
 
 
 def fetch_quote_eastmoney(stock: dict[str, Any], timeout: int = 8) -> QuoteResult:
-    """主数据源：东方财富公开行情接口（云端直连，未复权实时/收盘价）。"""
+    """主数据源：东方财富公开行情接口（云端直连，未复权实时/收盘价与涨跌幅）。"""
     secid = stock["eastmoney_secid"]
     url = (
         f"https://push2.eastmoney.com/api/qt/stock/get?"
-        f"secid={urllib.parse.quote(secid)}&fields=f43,f44,f45,f46,f57,f58,f60,f86"
+        f"secid={urllib.parse.quote(secid)}&fields=f43,f44,f45,f46,f57,f58,f60,f86,f170"
     )
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     try:
@@ -439,6 +553,12 @@ def fetch_quote_eastmoney(stock: dict[str, Any], timeout: int = 8) -> QuoteResul
         price = float(raw_price) / 100.0
         prev_close = float(data["f60"]) / 100.0 if data.get("f60") not in (None, "-") else None
         low = float(data["f45"]) / 100.0 if data.get("f45") not in (None, "-") else None
+        raw_pct = data.get("f170")
+        change_pct = (
+            round(float(raw_pct) / 100.0, 2)
+            if raw_pct not in (None, "-")
+            else compute_change_pct(price, prev_close)
+        )
         ts = data.get("f86")
         quote_time = (
             dt.datetime.fromtimestamp(int(ts), tz=BEIJING_TZ).strftime("%Y-%m-%d %H:%M:%S")
@@ -452,13 +572,14 @@ def fetch_quote_eastmoney(stock: dict[str, Any], timeout: int = 8) -> QuoteResul
             intraday_low=low,
             source="eastmoney",
             quote_time=quote_time,
+            change_pct=change_pct,
         )
     except Exception as exc:
         raise QuoteSourceError(f"eastmoney 抓取失败: {type(exc).__name__}: {exc}") from exc
 
 
 def fetch_quote_sina(stock: dict[str, Any], timeout: int = 8) -> QuoteResult:
-    """备数据源：新浪财经行情接口（云端直连，未复权实时/收盘价）。"""
+    """备数据源：新浪财经行情接口（云端直连，未复权实时/收盘价与涨跌幅）。"""
     sym = stock["sina_symbol"]
     url = f"https://hq.sinajs.cn/list={urllib.parse.quote(sym)}"
     req = urllib.request.Request(
@@ -479,6 +600,7 @@ def fetch_quote_sina(stock: dict[str, Any], timeout: int = 8) -> QuoteResult:
         low = float(parts[5])
         if price <= 0:
             raise QuoteSourceError("新浪行情当前价为 0")
+        change_pct = compute_change_pct(price, prev_close)
         quote_time = f"{parts[30]} {parts[31]}"
         return QuoteResult(
             code=stock["code"],
@@ -487,6 +609,7 @@ def fetch_quote_sina(stock: dict[str, Any], timeout: int = 8) -> QuoteResult:
             intraday_low=low,
             source="sina",
             quote_time=quote_time,
+            change_pct=change_pct,
         )
     except Exception as exc:
         raise QuoteSourceError(f"sina 抓取失败: {type(exc).__name__}: {exc}") from exc
@@ -568,42 +691,119 @@ class DataSourceManager:
         return None, notices
 
 
+_BARK_PLACEHOLDERS = frozenset({"", "YOUR_BARK_KEY_HERE", "YOUR_SECOND_BARK_URL_HERE"})
+
+
+def _normalize_bark_target(raw_value: str, default_server: str) -> Optional[str]:
+    """将完整 Bark 地址或纯设备 Key 规范化为可 POST 的目标 URL。"""
+    s = raw_value.strip()
+    if not s or s in _BARK_PLACEHOLDERS:
+        return None
+    if s.startswith("http://") or s.startswith("https://"):
+        return f"{s.rstrip('/')}/"
+    server = default_server.rstrip("/") or "https://api.day.app"
+    return f"{server}/{urllib.parse.quote(s)}/"
+
+
+def resolve_bark_targets(config: dict[str, Any]) -> list[str]:
+    """解析全部 Bark 推送目标（主地址 BARK_KEY + 额外地址 BARK_URL_2 / BARK_EXTRA_URLS），去重保序。"""
+    bark_cfg = config.get("bark", {})
+    primary_server = (
+        os.environ.get(bark_cfg.get("server_url_env", "BARK_SERVER_URL"), "").strip() or "https://api.day.app"
+    )
+    primary_key = os.environ.get(bark_cfg.get("key_env", "BARK_KEY"), "").strip()
+
+    extra_server = (
+        os.environ.get(bark_cfg.get("extra_server_url_env", "BARK_SERVER_URL_2"), "").strip() or primary_server
+    )
+    extra_envs = bark_cfg.get("extra_url_envs", ["BARK_URL_2", "BARK_EXTRA_URLS"])
+
+    urls: list[str] = []
+    seen: set[str] = set()
+
+    primary_url = _normalize_bark_target(primary_key, primary_server)
+    if primary_url and primary_url not in seen:
+        seen.add(primary_url)
+        urls.append(primary_url)
+
+    for env_name in extra_envs:
+        raw_env = os.environ.get(env_name, "").strip()
+        if not raw_env:
+            continue
+        for item in re.split(r"[\n,;]+", raw_env):
+            target = _normalize_bark_target(item, extra_server)
+            if target and target not in seen:
+                seen.add(target)
+                urls.append(target)
+
+    return urls
+
+
 def send_bark_notification(
     title: str,
     body: str,
     config: dict[str, Any],
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """发送 Bark 推送（分组固定 StockMonitor，日志与返回严格脱敏）。"""
+    """发送 Bark 推送到全部已配置地址（分组固定 StockMonitor，日志与返回严格脱敏）。"""
     bark_cfg = config.get("bark", {})
     group = bark_cfg.get("group", "StockMonitor")
     enabled = os.environ.get(bark_cfg.get("enabled_env", "BARK_ENABLED"), "false").lower() == "true"
-    server = os.environ.get(bark_cfg.get("server_url_env", "BARK_SERVER_URL"), "https://api.day.app").rstrip("/")
-    key = os.environ.get(bark_cfg.get("key_env", "BARK_KEY"), "").strip()
+    targets = resolve_bark_targets(config)
 
     safe_title = mask_secrets(title)
     safe_body = mask_secrets(body)
 
-    if dry_run or not enabled or not key or key == "YOUR_BARK_KEY_HERE":
-        return {"sent": False, "reason": "dry_run_or_disabled_or_missing_key", "group": group, "title": safe_title}
+    if dry_run or not enabled or not targets:
+        return {
+            "sent": False,
+            "reason": "dry_run_or_disabled_or_missing_key",
+            "group": group,
+            "title": safe_title,
+            "total_targets": len(targets),
+        }
 
-    url = f"{server}/{urllib.parse.quote(key)}/"
     payload = json.dumps(
         {"title": safe_title, "body": safe_body, "group": group},
         ensure_ascii=False,
     ).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=payload,
-        headers={"Content-Type": "application/json; charset=utf-8"},
-        method="POST",
-    )
-    try:
-        timeout = int(bark_cfg.get("timeout_seconds", 8))
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return {"sent": resp.status == 200, "status": resp.status, "group": group}
-    except Exception as exc:
-        return {"sent": False, "reason": mask_secrets(f"{type(exc).__name__}: {exc}"), "group": group}
+    timeout = int(bark_cfg.get("timeout_seconds", 8))
+
+    target_results: list[dict[str, Any]] = []
+    for idx, url in enumerate(targets, start=1):
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={"Content-Type": "application/json; charset=utf-8"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                target_results.append({"target": f"target_{idx}", "sent": resp.status == 200, "status": resp.status})
+        except Exception as exc:
+            target_results.append(
+                {
+                    "target": f"target_{idx}",
+                    "sent": False,
+                    "reason": mask_secrets(f"{type(exc).__name__}: {exc}", extra_secrets=[url]),
+                }
+            )
+
+    sent_count = sum(1 for r in target_results if r["sent"])
+    all_sent = sent_count == len(target_results)
+    summary_res: dict[str, Any] = {
+        "sent": all_sent,
+        "sent_count": sent_count,
+        "total_targets": len(target_results),
+        "group": group,
+        "results": target_results,
+    }
+    if len(target_results) == 1 and "status" in target_results[0]:
+        summary_res["status"] = target_results[0]["status"]
+    elif not all_sent:
+        failed_reasons = [f"{r['target']}:{r.get('reason', r.get('status'))}" for r in target_results if not r["sent"]]
+        summary_res["reason"] = "; ".join(failed_reasons)
+    return summary_res
 
 
 def build_daily_summary(
@@ -611,20 +811,83 @@ def build_daily_summary(
     states: dict[str, dict[str, Any]],
     trade_date: str,
 ) -> str:
-    """构建每日 15:00 Bark 汇总消息（仅读取 SQLite 状态，不额外触发抓数）。"""
+    """构建通用汇总消息（使用估值区间文案并包含涨跌幅）。"""
     lines = [f"A股价值监控日报（{trade_date} 北京时间）"]
     for stock in stocks:
         code = stock["code"]
         st = states[code]
-        tier = st["current_tier"]
+        tier = int(st["current_tier"])
         lp = st.get("last_price")
+        pct = st.get("last_change_pct")
         lt = st.get("last_price_time") or "今日未抓取"
-        price_str = f"{lp:.2f}元" if isinstance(lp, (int, float)) else "无数据"
+        price_str = f"{lp:.2f}元({format_change_pct(pct)})" if isinstance(lp, (int, float)) else "无数据"
         lines.append(
-            f"- {stock['name']}({code}) | 档位{tier} | 最新:{price_str} ({lt}) "
-            f"| 高上沿连涨:{st.get('high_recovery_streak',0)}日"
+            f"- {stock['name']}({code}) | {tier_label(tier)} | 最新:{price_str} ({lt}) "
+            f"| 高于合理上沿连涨:{st.get('high_recovery_streak', 0)}日"
         )
     return "\n".join(lines)
+
+
+def build_period_summary(
+    stocks: list[dict[str, Any]],
+    states: dict[str, dict[str, Any]],
+    quotes_by_code: dict[str, list[dict[str, Any]]],
+    trade_date: str,
+    slot_hm: str,
+    pre_tiers: Optional[dict[str, int]] = None,
+) -> Optional[tuple[str, str]]:
+    """构建 12:30 午间日报（12:30 前数据）或 14:30 尾盘日报（12:30 后余下数据）。
+
+    仅覆盖处于合理价值区间（档位2）与低于合理价格均值（档位3）的标的；
+    若无符合条件的标的，返回 None（静默跳过不推送）。
+    """
+    is_midday = slot_hm == "12:30"
+    title = (
+        f"StockMonitor 午间日报 {trade_date} 12:30"
+        if is_midday
+        else f"StockMonitor 尾盘日报 {trade_date} 14:30"
+    )
+    header = (
+        f"A股价值监控午间日报（{trade_date} 12:30前数据）"
+        if is_midday
+        else f"A股价值监控尾盘日报（{trade_date} 12:30后余下数据）"
+    )
+
+    body_lines: list[str] = []
+    for stock in stocks:
+        code = stock["code"]
+        st = states[code]
+        tier = int(st["current_tier"])
+        prev_tier = int(pre_tiers[code]) if pre_tiers and code in pre_tiers else tier
+        qlist = quotes_by_code.get(code, [])
+
+        if is_midday:
+            if tier not in (2, 3):
+                continue
+        else:
+            # 14:30 report covers current Tier 2/3 stocks plus any Tier 2/3 stock that just
+            # auto-downgraded to Tier 1 during this 14:30 close check.
+            if tier not in (2, 3) and prev_tier not in (2, 3) and not qlist:
+                continue
+
+        status_text = tier_label(tier)
+        if not is_midday and prev_tier in (2, 3) and tier == 1:
+            status_text = f"{status_text}（已自动降档）"
+
+        if qlist:
+            snap_str = " | ".join(
+                f"{q['slot_hm']} {q['price']:.2f}元({format_change_pct(q.get('change_pct'))})" for q in qlist
+            )
+        else:
+            snap_str = "本时段无抓数记录"
+
+        streak_part = f" | 高于合理上沿连涨:{st.get('high_recovery_streak', 0)}日" if tier in (2, 3) else ""
+        body_lines.append(f"- {stock['name']}({code}) | {status_text}{streak_part}\n  {snap_str}")
+
+    if not body_lines:
+        return None
+
+    return title, "\n".join([header, *body_lines])
 
 
 def configure_logging(log_path: Path) -> None:
@@ -656,11 +919,14 @@ def run_once(
     try:
         stocks = config["stocks"]
         states = db.load_or_init_states(stocks, now_str)
+        pre_tiers = {s["code"]: int(states[s["code"]]["current_tier"]) for s in stocks}
         due = due_stocks_for_slot(stocks, states, slot_hm, config)
         logger.info("时点 %s 到点需抓取股票: %s", slot_hm, [s["code"] for s in due] or "无")
 
-        is_close_check = slot_hm in config.get("close_check_slots", ["15:00", "15:30"])
+        is_close_check = slot_hm in config.get("close_check_slots", ["14:30"])
+        tier1_move_threshold = float(config.get("tier1_move_alert_pct", 1.0))
         immediate_alerts: list[str] = []
+        tier1_move_alerts: list[str] = []
         source_notices: list[str] = []
 
         if due and not dry_run:
@@ -691,6 +957,7 @@ def run_once(
                     is_close_check=is_close_check,
                     config=config,
                     intraday_low=q.intraday_low,
+                    change_pct=q.change_pct,
                 )
                 states[stock["code"]] = ev.new_state
                 db.save_state(stock["code"], ev.new_state, now_str)
@@ -698,16 +965,48 @@ def run_once(
                     db.record_event(trade_date_str, stock["code"], e["type"], e["message"], now_str)
                 immediate_alerts.extend(ev.immediate_bark_messages)
 
-        # 即时推送：理想买入区间 / 数据源异常、重试、切换与恢复
+                # 高于合理价值区间（档位1）：取消日报，仅在涨跌幅绝对值 >= 1% 时推送
+                if int(ev.new_state["current_tier"]) == 1 and q.change_pct is not None:
+                    if abs(q.change_pct) >= tier1_move_threshold:
+                        move_msg = (
+                            f"【波动提醒】{stock['name']}({stock['code']}) 现价 {q.price:.2f}元"
+                            f"（涨跌幅 {format_change_pct(q.change_pct)}），"
+                            f"估值状态：{tier_label(1)}（北京时间 {q.quote_time}）"
+                        )
+                        db.record_event(trade_date_str, stock["code"], "tier1_move_alert", move_msg, now_str)
+                        tier1_move_alerts.append(move_msg)
+
+        # 即时推送：处于/跌破理想买入区间、数据源异常/重试/切换/恢复
         for msg in immediate_alerts + source_notices:
             res = send_bark_notification("StockMonitor 重要提醒", msg, config, dry_run=dry_run)
             logger.info("Bark 即时通知结果: %s", mask_secrets(str(res)))
 
-        # 每日 15:00 统一汇总推送
-        if slot_hm == config.get("daily_summary_slot", "15:00"):
-            summary = build_daily_summary(stocks, states, trade_date_str)
-            res = send_bark_notification(f"StockMonitor 日报 {trade_date_str}", summary, config, dry_run=dry_run)
-            logger.info("Bark 15:00 汇总结果: %s", mask_secrets(str(res)))
+        # 高于合理价值区间（档位1）涨跌幅 >= 1% 波动推送
+        for msg in tier1_move_alerts:
+            res = send_bark_notification("StockMonitor 波动提醒", msg, config, dry_run=dry_run)
+            logger.info("Bark 波动提醒结果: %s", mask_secrets(str(res)))
+
+        # 12:30 午间日报（12:30前数据）与 14:30 尾盘日报（12:30后余下数据），仅针对档位2/3
+        summary_slots = config.get("summary_slots", ["12:30", "14:30"])
+        if slot_hm in summary_slots:
+            if slot_hm == "12:30":
+                quotes_window = db.get_quotes_by_date_window(trade_date_str, before_slot="12:30")
+            else:
+                quotes_window = db.get_quotes_by_date_window(trade_date_str, from_slot="12:30")
+            report = build_period_summary(
+                stocks=stocks,
+                states=states,
+                quotes_by_code=quotes_window,
+                trade_date=trade_date_str,
+                slot_hm=slot_hm,
+                pre_tiers=pre_tiers,
+            )
+            if report is None:
+                logger.info("时点 %s 无处于/低于合理价值区间的标的，静默跳过日报推送。", slot_hm)
+            else:
+                rep_title, rep_body = report
+                res = send_bark_notification(rep_title, rep_body, config, dry_run=dry_run)
+                logger.info("Bark %s 日报结果: %s", slot_hm, mask_secrets(str(res)))
         return 0
     finally:
         db.close()

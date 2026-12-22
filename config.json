@@ -8,18 +8,20 @@
     "10:30",
     "11:30",
     "12:00",
+    "12:30",
     "13:00",
     "14:00",
-    "15:00",
-    "15:30"
+    "14:30"
   ],
   "tier_schedules": {
     "1": ["12:00"],
-    "2": ["10:00", "12:00", "15:00"],
-    "3": ["09:30", "10:30", "11:30", "13:00", "14:00", "15:00", "15:30"]
+    "2": ["10:00", "12:00", "14:30"],
+    "3": ["09:30", "10:30", "11:30", "13:00", "14:00", "14:30"]
   },
-  "close_check_slots": ["15:00", "15:30"],
-  "daily_summary_slot": "15:00",
+  "close_check_slots": ["14:30"],
+  "daily_summary_slot": "14:30",
+  "summary_slots": ["12:30", "14:30"],
+  "tier1_move_alert_pct": 1.0,
   "downgrade_buffer_pct": 0.02,
   "consecutive_close_days_required": 2,
   "trigger_tier_on_intraday_low": false,
@@ -27,6 +29,8 @@
     "enabled_env": "BARK_ENABLED",
     "server_url_env": "BARK_SERVER_URL",
     "key_env": "BARK_KEY",
+    "extra_url_envs": ["BARK_URL_2", "BARK_EXTRA_URLS"],
+    "extra_server_url_env": "BARK_SERVER_URL_2",
     "group": "StockMonitor",
     "timeout_seconds": 8
   },

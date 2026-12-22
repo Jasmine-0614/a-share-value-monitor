@@ -38,24 +38,23 @@ BEIJING_TZ = ZoneInfo("Asia/Shanghai")
 UTC_TZ = ZoneInfo("UTC")
 
 # Exact 1-to-1 mapping: UTC cron (Mon-Fri) -> Asia/Shanghai candidate slot (UTC+8, no DST).
-# All 9 slots fall on 01:30-07:30 UTC of the SAME calendar weekday (1-5).
+# All 9 slots fall on 01:30-06:30 UTC of the SAME calendar weekday (1-5).
 SCHEDULE_TO_SLOT: dict[str, str] = {
     "30 1 * * 1-5": "09:30",
     "0 2 * * 1-5": "10:00",
     "30 2 * * 1-5": "10:30",
     "30 3 * * 1-5": "11:30",
     "0 4 * * 1-5": "12:00",
+    "30 4 * * 1-5": "12:30",
     "0 5 * * 1-5": "13:00",
     "0 6 * * 1-5": "14:00",
-    "0 7 * * 1-5": "15:00",
-    "30 7 * * 1-5": "15:30",
+    "30 6 * * 1-5": "14:30",
 }
 
-# Continuous intraday slots use a strict 10-minute delay cap so late runs never
-# masquerade as on-time intraday snapshots. Stationary market-break/post-close slots
-# (12:00 lunch break, 15:00/15:30 post-close) allow up to 20 minutes while staying
-# safely clear of the next slot (>= 30 min gap).
-STATIONARY_SLOTS: frozenset[str] = frozenset({"12:00", "15:00", "15:30"})
+# Continuous intraday slots (including 14:30) use a strict 10-minute delay cap so late runs
+# never masquerade as on-time intraday snapshots. Lunch-break slots (12:00, 12:30) allow up
+# to 20 minutes while staying safely clear of the next slot (>= 30 min gap).
+STATIONARY_SLOTS: frozenset[str] = frozenset({"12:00", "12:30"})
 MAX_EARLY_SECONDS: int = 120
 INTRADAY_MAX_DELAY_SECONDS: int = 600
 STATIONARY_MAX_DELAY_SECONDS: int = 1200
@@ -708,9 +707,9 @@ def execute_run(
     # Live (or mocked-live) execution against real_db_path
     bark_cfg = config.get("bark", {})
     bark_enabled = os.environ.get(bark_cfg.get("enabled_env", "BARK_ENABLED"), "false").lower() == "true"
-    bark_key_set = bool(os.environ.get(bark_cfg.get("key_env", "BARK_KEY"), "").strip())
-    if bark_enabled and not bark_key_set:
-        warn = "BARK_ENABLED=true 但未配置 BARK_KEY，本次运行不会发送 Bark 推送。"
+    bark_targets_set = bool(monitor.resolve_bark_targets(config))
+    if bark_enabled and not bark_targets_set:
+        warn = "BARK_ENABLED=true 但未配置任何 Bark 推送地址（BARK_KEY / BARK_URL_2），本次运行不会发送 Bark 推送。"
         LOGGER.warning("%s", warn)
         print(f"::warning::{warn}")
 
