@@ -784,6 +784,131 @@ class TestGhaRunnerAndWorkflow(unittest.TestCase):
         self.assertTrue(restored["restored"])
         self.assertIn(trading_calendar.CALENDAR_CACHE_FILENAME, restored["files"])
 
+    def test_workflow_dispatch_enforce_window_and_fallback_schedule_dedup(self) -> None:
+        # 1) On-time external dispatch (09:30:15 CST == 01:30:15 UTC) -> run
+        ok_ext = gha_runner.resolve_trigger(
+            event_name="workflow_dispatch",
+            schedule_expr=None,
+            manual_slot="09:30",
+            manual_date="",
+            now_utc=dt.datetime(2026, 12, 22, 1, 30, 15, tzinfo=ZoneInfo("UTC")),
+            config=self.config,
+            enforce_window=True,
+        )
+        self.assertEqual(ok_ext.action, "run")
+        self.assertEqual(ok_ext.slot_hm, "09:30")
+        self.assertEqual(ok_ext.delay_seconds, 15.0)
+
+        # 2) Late external dispatch (09:40:05 CST -> 605s > 600s) -> stale_trigger
+        late_ext = gha_runner.resolve_trigger(
+            event_name="workflow_dispatch",
+            schedule_expr=None,
+            manual_slot="09:30",
+            manual_date="",
+            now_utc=dt.datetime(2026, 12, 22, 1, 40, 5, tzinfo=ZoneInfo("UTC")),
+            config=self.config,
+            enforce_window=True,
+        )
+        self.assertEqual(late_ext.action, "skip")
+        self.assertEqual(late_ext.reason, "stale_trigger")
+
+        # 3) Early external dispatch (09:27:00 CST -> -180s < -120s) -> early_trigger
+        early_ext = gha_runner.resolve_trigger(
+            event_name="workflow_dispatch",
+            schedule_expr=None,
+            manual_slot="09:30",
+            manual_date="",
+            now_utc=dt.datetime(2026, 12, 22, 1, 27, 0, tzinfo=ZoneInfo("UTC")),
+            config=self.config,
+            enforce_window=True,
+        )
+        self.assertEqual(early_ext.action, "skip")
+        self.assertEqual(early_ext.reason, "early_trigger")
+
+        # 4) Manual UI dispatch (enforce_window=False) at 16:00 CST still runs freely
+        manual_late = gha_runner.resolve_trigger(
+            event_name="workflow_dispatch",
+            schedule_expr=None,
+            manual_slot="09:30",
+            manual_date="2026-12-22",
+            now_utc=dt.datetime(2026, 12, 22, 8, 0, 0, tzinfo=ZoneInfo("UTC")),
+            config=self.config,
+            enforce_window=False,
+        )
+        self.assertEqual(manual_late.action, "run")
+        self.assertIsNone(manual_late.delay_seconds)
+
+        # 5) End-to-end dedup: Cloudflare dispatch runs 12:00, then fallback GitHub schedule skips as duplicate;
+        #    also verify enforce_window=True ignores force_rerun=True.
+        fetch_calls = []
+
+        def fake_fetch(stock, timeout):
+            fetch_calls.append(stock["code"])
+            return monitor.QuoteResult(stock["code"], 40.0, 41.0, 39.5, "eastmoney", "2026-12-22 12:00:05", change_pct=0.5)
+
+        res_ext = gha_runner.execute_run(
+            base_dir=self.tmp_dir,
+            event_name="workflow_dispatch",
+            manual_slot="12:00",
+            dry_run=False,
+            enforce_window=True,
+            run_id="run-cf-1",
+            now_utc=dt.datetime(2026, 12, 22, 4, 0, 5, tzinfo=ZoneInfo("UTC")),
+            fetchers={"eastmoney": fake_fetch, "sina": fake_fetch},
+            calendar_checker=self._offline_calendar,
+        )
+        self.assertEqual(res_ext["exit_code"], 0)
+        self.assertEqual(res_ext["status"], "completed")
+        first_fetch_count = len(fetch_calls)
+        self.assertGreater(first_fetch_count, 0)
+
+        # Fallback schedule arriving 5 min later skips without refetching
+        res_sched = gha_runner.execute_run(
+            base_dir=self.tmp_dir,
+            event_name="schedule",
+            schedule_expr="0 4 * * 1-5",
+            dry_run=False,
+            run_id="run-gha-fallback-1",
+            now_utc=dt.datetime(2026, 12, 22, 4, 5, 0, tzinfo=ZoneInfo("UTC")),
+            fetchers={"eastmoney": fake_fetch, "sina": fake_fetch},
+            calendar_checker=self._offline_calendar,
+        )
+        self.assertEqual(res_sched["exit_code"], 0)
+        self.assertEqual(res_sched["status"], "skipped_duplicate")
+        self.assertEqual(len(fetch_calls), first_fetch_count)
+
+        # Even if force_rerun=True is passed alongside enforce_window=True, dedup still blocks re-run
+        res_dup_ext = gha_runner.execute_run(
+            base_dir=self.tmp_dir,
+            event_name="workflow_dispatch",
+            manual_slot="12:00",
+            dry_run=False,
+            force_rerun=True,
+            enforce_window=True,
+            run_id="run-cf-dup",
+            now_utc=dt.datetime(2026, 12, 22, 4, 1, 0, tzinfo=ZoneInfo("UTC")),
+            fetchers={"eastmoney": fake_fetch, "sina": fake_fetch},
+            calendar_checker=self._offline_calendar,
+        )
+        self.assertEqual(res_dup_ext["status"], "skipped_duplicate")
+        self.assertEqual(len(fetch_calls), first_fetch_count)
+
+    def test_workflow_enforce_window_and_cloudflare_worker_slot_consistency(self) -> None:
+        wf_text = WORKFLOW_PATH.read_text(encoding="utf-8")
+        self.assertIn("enforce_window:", wf_text)
+        self.assertIn("ENFORCE_WINDOW: ${{ github.event_name == 'workflow_dispatch' && inputs.enforce_window }}", wf_text)
+
+        worker_path = REPO_ROOT / "cloudflare-worker" / "worker.js"
+        worker_text = worker_path.read_text(encoding="utf-8")
+        pairs = dict(re.findall(r'"(\d{2}:\d{2})":\s*"(\d{2}:\d{2})"', worker_text))
+        self.assertEqual(len(pairs), 9)
+        self.assertEqual(set(pairs.values()), set(self.config["candidate_slots"]))
+        expected_utc_map = {
+            f"{int(expr.split()[1]):02d}:{int(expr.split()[0]):02d}": slot
+            for expr, slot in gha_runner.SCHEDULE_TO_SLOT.items()
+        }
+        self.assertEqual(pairs, expected_utc_map)
+
 
 if __name__ == "__main__":
     unittest.main()

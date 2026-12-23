@@ -118,6 +118,7 @@ def resolve_trigger(
     manual_date: Optional[str],
     now_utc: dt.datetime,
     config: dict[str, Any],
+    enforce_window: bool = False,
     max_early_seconds: int = MAX_EARLY_SECONDS,
     intraday_max_delay_seconds: int = INTRADAY_MAX_DELAY_SECONDS,
     stationary_max_delay_seconds: int = STATIONARY_MAX_DELAY_SECONDS,
@@ -141,6 +142,76 @@ def resolve_trigger(
             persist_cache=False,
         )
 
+    def _check_time_window(
+        slot_hm: str, trade_date: dt.date
+    ) -> tuple[dt.datetime, float, int, Optional[TriggerDecision]]:
+        hour, minute = map(int, slot_hm.split(":"))
+        scheduled_bj = dt.datetime(
+            trade_date.year, trade_date.month, trade_date.day, hour, minute, 0, tzinfo=BEIJING_TZ
+        )
+        delay_seconds = (actual_bj - scheduled_bj).total_seconds()
+        max_delay = max_delay_for_slot(slot_hm, intraday_max_delay_seconds, stationary_max_delay_seconds)
+
+        if trade_date.weekday() >= 5:
+            return (
+                scheduled_bj,
+                delay_seconds,
+                max_delay,
+                TriggerDecision(
+                    action="skip",
+                    reason="non_trading_day",
+                    slot_hm=slot_hm,
+                    trade_date=trade_date,
+                    scheduled_bj=scheduled_bj,
+                    actual_bj=actual_bj,
+                    delay_seconds=delay_seconds,
+                    detail=f"{trade_date.isoformat()} 为周末，A股休市，跳过时点 {slot_hm}。",
+                    calendar_source="weekend",
+                ),
+            )
+
+        if delay_seconds < -max_early_seconds:
+            return (
+                scheduled_bj,
+                delay_seconds,
+                max_delay,
+                TriggerDecision(
+                    action="skip",
+                    reason="early_trigger",
+                    slot_hm=slot_hm,
+                    trade_date=trade_date,
+                    scheduled_bj=scheduled_bj,
+                    actual_bj=actual_bj,
+                    delay_seconds=delay_seconds,
+                    detail=(
+                        f"时点 {slot_hm} 实际触发时间 {actual_bj.strftime('%Y-%m-%d %H:%M:%S')} "
+                        f"早于计划时间 {-delay_seconds:.0f}s（超过容差 {max_early_seconds}s），跳过执行。"
+                    ),
+                ),
+            )
+
+        if delay_seconds > max_delay:
+            return (
+                scheduled_bj,
+                delay_seconds,
+                max_delay,
+                TriggerDecision(
+                    action="skip",
+                    reason="stale_trigger",
+                    slot_hm=slot_hm,
+                    trade_date=trade_date,
+                    scheduled_bj=scheduled_bj,
+                    actual_bj=actual_bj,
+                    delay_seconds=delay_seconds,
+                    detail=(
+                        f"时点 {slot_hm} 触发已迟到 {delay_seconds:.0f}s（上限 {max_delay}s，"
+                        f"实际北京时间 {actual_bj.strftime('%Y-%m-%d %H:%M:%S')}），跳过执行以防迟到数据冒充准点快照。"
+                    ),
+                ),
+            )
+
+        return scheduled_bj, delay_seconds, max_delay, None
+
     if event_name == "schedule":
         expr = (schedule_expr or "").strip()
         slot_hm = SCHEDULE_TO_SLOT.get(expr)
@@ -157,55 +228,9 @@ def resolve_trigger(
             )
 
         trade_date = actual_bj.date()
-        hour, minute = map(int, slot_hm.split(":"))
-        scheduled_bj = dt.datetime(
-            trade_date.year, trade_date.month, trade_date.day, hour, minute, 0, tzinfo=BEIJING_TZ
-        )
-        delay_seconds = (actual_bj - scheduled_bj).total_seconds()
-
-        if trade_date.weekday() >= 5:
-            return TriggerDecision(
-                action="skip",
-                reason="non_trading_day",
-                slot_hm=slot_hm,
-                trade_date=trade_date,
-                scheduled_bj=scheduled_bj,
-                actual_bj=actual_bj,
-                delay_seconds=delay_seconds,
-                detail=f"{trade_date.isoformat()} 为周末，A股休市，跳过时点 {slot_hm}。",
-                calendar_source="weekend",
-            )
-
-        if delay_seconds < -max_early_seconds:
-            return TriggerDecision(
-                action="skip",
-                reason="early_trigger",
-                slot_hm=slot_hm,
-                trade_date=trade_date,
-                scheduled_bj=scheduled_bj,
-                actual_bj=actual_bj,
-                delay_seconds=delay_seconds,
-                detail=(
-                    f"时点 {slot_hm} 实际触发时间 {actual_bj.strftime('%Y-%m-%d %H:%M:%S')} "
-                    f"早于计划时间 {-delay_seconds:.0f}s（超过容差 {max_early_seconds}s），跳过执行。"
-                ),
-            )
-
-        max_delay = max_delay_for_slot(slot_hm, intraday_max_delay_seconds, stationary_max_delay_seconds)
-        if delay_seconds > max_delay:
-            return TriggerDecision(
-                action="skip",
-                reason="stale_trigger",
-                slot_hm=slot_hm,
-                trade_date=trade_date,
-                scheduled_bj=scheduled_bj,
-                actual_bj=actual_bj,
-                delay_seconds=delay_seconds,
-                detail=(
-                    f"时点 {slot_hm} 触发已迟到 {delay_seconds:.0f}s（上限 {max_delay}s，"
-                    f"实际北京时间 {actual_bj.strftime('%Y-%m-%d %H:%M:%S')}），跳过执行以防迟到数据冒充准点快照。"
-                ),
-            )
+        scheduled_bj, delay_seconds, max_delay, window_skip = _check_time_window(slot_hm, trade_date)
+        if window_skip is not None:
+            return window_skip
 
         cal = _check_calendar(trade_date)
         if not cal.is_trading_day:
@@ -272,6 +297,14 @@ def resolve_trigger(
         else:
             trade_date = actual_bj.date()
 
+        scheduled_bj: Optional[dt.datetime] = None
+        delay_seconds: Optional[float] = None
+        max_delay: Optional[int] = None
+        if enforce_window:
+            scheduled_bj, delay_seconds, max_delay, window_skip = _check_time_window(slot_hm, trade_date)
+            if window_skip is not None:
+                return window_skip
+
         cal = _check_calendar(trade_date)
         if not cal.is_trading_day:
             return TriggerDecision(
@@ -279,24 +312,32 @@ def resolve_trigger(
                 reason="non_trading_day",
                 slot_hm=slot_hm,
                 trade_date=trade_date,
-                scheduled_bj=None,
+                scheduled_bj=scheduled_bj,
                 actual_bj=actual_bj,
-                delay_seconds=None,
-                detail=f"{cal.detail} 跳过手动触发时点 {slot_hm}。",
+                delay_seconds=delay_seconds,
+                detail=f"{cal.detail} 跳过{'外部定时' if enforce_window else '手动'}触发时点 {slot_hm}。",
                 calendar_source=cal.source,
                 calendar_cache_updated=cal.cache_updated,
                 calendar_warnings=cal.warnings,
             )
+
+        if enforce_window:
+            detail = (
+                f"外部定时触发 workflow_dispatch (enforce_window=true) -> date={trade_date.isoformat()} slot={slot_hm}，"
+                f"延迟 {delay_seconds:.0f}s（上限 {max_delay}s），交易日判定来源={cal.source}，允许执行。"
+            )
+        else:
+            detail = f"手动触发 workflow_dispatch -> date={trade_date.isoformat()} slot={slot_hm}（交易日来源={cal.source}）。"
 
         return TriggerDecision(
             action="run",
             reason="ok",
             slot_hm=slot_hm,
             trade_date=trade_date,
-            scheduled_bj=None,
+            scheduled_bj=scheduled_bj,
             actual_bj=actual_bj,
-            delay_seconds=None,
-            detail=f"手动触发 workflow_dispatch -> date={trade_date.isoformat()} slot={slot_hm}（交易日来源={cal.source}）。",
+            delay_seconds=delay_seconds,
+            detail=detail,
             calendar_source=cal.source,
             calendar_cache_updated=cal.cache_updated,
             calendar_warnings=cal.warnings,
@@ -498,6 +539,7 @@ def execute_run(
     manual_date: Optional[str] = None,
     dry_run: bool = False,
     force_rerun: bool = False,
+    enforce_window: bool = False,
     run_id: str = "",
     now_utc: Optional[dt.datetime] = None,
     fetchers: Optional[dict[str, Callable[[dict[str, Any], int], monitor.QuoteResult]]] = None,
@@ -539,6 +581,7 @@ def execute_run(
         manual_date=manual_date,
         now_utc=now_utc,
         config=config,
+        enforce_window=enforce_window,
         max_early_seconds=max_early_seconds,
         intraday_max_delay_seconds=intraday_max_delay_seconds,
         stationary_max_delay_seconds=stationary_max_delay_seconds,
@@ -613,7 +656,7 @@ def execute_run(
         }
 
     assert decision.slot_hm is not None and decision.trade_date is not None
-    effective_force = bool(force_rerun and event_name == "workflow_dispatch")
+    effective_force = bool(force_rerun and event_name == "workflow_dispatch" and not enforce_window)
     is_dup, dup_source = is_duplicate_slot(runner_state, real_db_path, decision.trade_date, decision.slot_hm)
     if is_dup and not effective_force:
         detail = (
@@ -1010,6 +1053,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--manual-date", default=os.environ.get("MANUAL_DATE", ""))
     run_p.add_argument("--dry-run", default=os.environ.get("DRY_RUN", "false"))
     run_p.add_argument("--force-rerun", default=os.environ.get("FORCE_RERUN", "false"))
+    run_p.add_argument("--enforce-window", default=os.environ.get("ENFORCE_WINDOW", "false"))
     run_p.add_argument("--run-id", default=os.environ.get("GITHUB_RUN_ID", ""))
 
     rest_p = sub.add_parser("state-restore", help="Restore allowlisted state files from private state branch")
@@ -1048,6 +1092,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             manual_date=args.manual_date,
             dry_run=_parse_bool(args.dry_run, default=False),
             force_rerun=_parse_bool(args.force_rerun, default=False),
+            enforce_window=_parse_bool(args.enforce_window, default=False),
             run_id=args.run_id,
         )
         return int(result["exit_code"])

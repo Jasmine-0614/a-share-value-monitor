@@ -46,6 +46,11 @@ on:
         required: false
         default: false
         type: boolean
+      enforce_window:
+        description: 'Enforce strict on-time window guard on workflow_dispatch (used by external cron)'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -84,6 +89,7 @@ jobs:
           MANUAL_DATE: ${{ inputs.date }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
           FORCE_RERUN: ${{ github.event_name == 'workflow_dispatch' && inputs.force_rerun }}
+          ENFORCE_WINDOW: ${{ github.event_name == 'workflow_dispatch' && inputs.enforce_window }}
           BARK_ENABLED: ${{ vars.BARK_ENABLED || 'false' }}
           BARK_SERVER_URL: ${{ vars.BARK_SERVER_URL || 'https://api.day.app' }}
           BARK_KEY: ${{ secrets.BARK_KEY }}

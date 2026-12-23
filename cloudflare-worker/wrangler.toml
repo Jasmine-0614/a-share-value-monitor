@@ -1,0 +1,21 @@
+name = "a-share-value-monitor-cron"
+main = "worker.js"
+compatibility_date = "2025-01-01"
+
+[triggers]
+# UTC Mon-Fri every 30 min from 01:00 to 06:30 UTC (09:00-14:30 Asia/Shanghai).
+# worker.js maps the exact 9 slots (09:30, 10:00, 10:30, 11:30, 12:00, 12:30, 13:00, 14:00, 14:30)
+# and skips the 3 unused half-hour ticks (09:00, 11:00, 13:30 CST) with zero API calls.
+crons = ["0,30 1-6 * * 1-5"]
+
+[vars]
+GITHUB_OWNER = "Jasmine-0614"
+GITHUB_REPO = "a-share-value-monitor"
+GITHUB_WORKFLOW = "stock_monitor.yml"
+GITHUB_REF = "main"
+DRY_RUN = "false"
+
+# Do NOT put GITHUB_TOKEN here! Set it as an encrypted Secret via:
+#   Cloudflare Dashboard -> Worker -> Settings -> Variables and Secrets -> Add Secret (GITHUB_TOKEN)
+# or CLI:
+#   npx wrangler secret put GITHUB_TOKEN
