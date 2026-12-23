@@ -72,6 +72,18 @@
       "schedule_expr": "30 2 * * 1-5",
       "run_id": "51292094612",
       "delay_seconds": 23265.1
+    },
+    {
+      "timestamp_bj": "2026-12-23 18:41:12",
+      "trade_date": "2026-12-23",
+      "slot": "11:30",
+      "status": "skipped_stale_trigger",
+      "reason": "stale_trigger",
+      "detail": "时点 11:30 触发已迟到 25872s（上限 600s，实际北京时间 2026-12-23 18:41:12），跳过执行以防迟到数据冒充准点快照。",
+      "event_name": "schedule",
+      "schedule_expr": "30 3 * * 1-5",
+      "run_id": "51311971479",
+      "delay_seconds": 25872.1
     }
   ]
 }
