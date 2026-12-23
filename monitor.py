@@ -477,8 +477,9 @@ class StockMonitorDB:
         *,
         before_slot: Optional[str] = None,
         from_slot: Optional[str] = None,
+        to_slot: Optional[str] = None,
     ) -> dict[str, list[dict[str, Any]]]:
-        """按交易日与时点区间查询已抓取快照（before_slot 为开区间 <，from_slot 为闭区间 >=）。"""
+        """按交易日与时点区间查询已抓取快照（before_slot 为 <，from_slot 为 >=，to_slot 为 <=）。"""
         sql = "SELECT slot_hm, code, price, prev_close, change_pct, quote_time FROM quotes WHERE trade_date = ?"
         params: list[Any] = [trade_date]
         if before_slot is not None:
@@ -487,6 +488,9 @@ class StockMonitorDB:
         if from_slot is not None:
             sql += " AND slot_hm >= ?"
             params.append(from_slot)
+        if to_slot is not None:
+            sql += " AND slot_hm <= ?"
+            params.append(to_slot)
         sql += " ORDER BY slot_hm ASC, id ASC"
         rows = self.conn.execute(sql, tuple(params)).fetchall()
         grouped: dict[str, list[dict[str, Any]]] = {}
@@ -865,8 +869,7 @@ def build_period_summary(
             if tier not in (2, 3):
                 continue
         else:
-            # 14:30 report covers current Tier 2/3 stocks plus any Tier 2/3 stock that just
-            # auto-downgraded to Tier 1 during this 14:30 close check.
+            # 14:30 report covers current Tier 2/3 stocks plus any Tier 2/3 stock captured in this window.
             if tier not in (2, 3) and prev_tier not in (2, 3) and not qlist:
                 continue
 
@@ -923,7 +926,8 @@ def run_once(
         due = due_stocks_for_slot(stocks, states, slot_hm, config)
         logger.info("时点 %s 到点需抓取股票: %s", slot_hm, [s["code"] for s in due] or "无")
 
-        is_close_check = slot_hm in config.get("close_check_slots", ["14:30"])
+        is_close_check = slot_hm in config.get("close_check_slots", ["15:30"])
+        is_silent_slot = slot_hm in config.get("silent_slots", ["15:30"])
         tier1_move_threshold = float(config.get("tier1_move_alert_pct", 1.0))
         immediate_alerts: list[str] = []
         tier1_move_alerts: list[str] = []
@@ -965,8 +969,8 @@ def run_once(
                     db.record_event(trade_date_str, stock["code"], e["type"], e["message"], now_str)
                 immediate_alerts.extend(ev.immediate_bark_messages)
 
-                # 高于合理价值区间（档位1）：取消日报，仅在涨跌幅绝对值 >= 1% 时推送
-                if int(ev.new_state["current_tier"]) == 1 and q.change_pct is not None:
+                # 高于合理价值区间（档位1）：取消日报，仅在非静默时点且涨跌幅绝对值 >= 1% 时推送
+                if not is_silent_slot and int(ev.new_state["current_tier"]) == 1 and q.change_pct is not None:
                     if abs(q.change_pct) >= tier1_move_threshold:
                         move_msg = (
                             f"【波动提醒】{stock['name']}({stock['code']}) 现价 {q.price:.2f}元"
@@ -975,6 +979,15 @@ def run_once(
                         )
                         db.record_event(trade_date_str, stock["code"], "tier1_move_alert", move_msg, now_str)
                         tier1_move_alerts.append(move_msg)
+
+        if is_silent_slot:
+            suppressed = len(immediate_alerts) + len(source_notices) + len(tier1_move_alerts)
+            logger.info(
+                "时点 %s 为静默收盘判据抓数（无需推送），已完成收盘核实与状态更新，跳过 %d 条 Bark 推送。",
+                slot_hm,
+                suppressed,
+            )
+            return 0
 
         # 即时推送：处于/跌破理想买入区间、数据源异常/重试/切换/恢复
         for msg in immediate_alerts + source_notices:
@@ -986,13 +999,13 @@ def run_once(
             res = send_bark_notification("StockMonitor 波动提醒", msg, config, dry_run=dry_run)
             logger.info("Bark 波动提醒结果: %s", mask_secrets(str(res)))
 
-        # 12:30 午间日报（12:30前数据）与 14:30 尾盘日报（12:30后余下数据），仅针对档位2/3
+        # 12:30 午间日报（12:30前数据）与 14:30 尾盘日报（12:30后至14:30余下数据），仅针对档位2/3
         summary_slots = config.get("summary_slots", ["12:30", "14:30"])
         if slot_hm in summary_slots:
             if slot_hm == "12:30":
                 quotes_window = db.get_quotes_by_date_window(trade_date_str, before_slot="12:30")
             else:
-                quotes_window = db.get_quotes_by_date_window(trade_date_str, from_slot="12:30")
+                quotes_window = db.get_quotes_by_date_window(trade_date_str, from_slot="12:30", to_slot="14:30")
             report = build_period_summary(
                 stocks=stocks,
                 states=states,

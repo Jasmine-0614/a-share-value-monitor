@@ -2,7 +2,7 @@
 
 本目录提供免费的 **Cloudflare Workers Cron** 调度器，用于按北京时间准点调用 GitHub Actions `workflow_dispatch` API，绕过 GitHub 自带 `schedule` 的高峰期排队延迟（通常延迟仅 1～3 秒）。
 
-- **费用**：Cloudflare Workers 免费套餐（每天 10 万次额度，本任务工作日仅触发 12 次、实际请求 GitHub 9 次，完全免费、无需绑卡）。
+- **费用**：Cloudflare Workers 免费套餐（每天 10 万次额度，本任务工作日仅触发 14 次、实际请求 GitHub 10 次，完全免费、无需绑卡）。
 - **安全**：
   - 使用**最小权限 Fine-Grained PAT**（仅限本仓库 `Actions: Read and write`），存在 Cloudflare 加密 Secret 中，不入库、不打印。
   - Worker 的公网 HTTP 接口仅为只读健康检查，**不提供**无鉴权触发能力。
@@ -15,7 +15,7 @@
 1. 打开 GitHub：**Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token**。
 2. 填写：
    - **Token name**：例如 `a-share-monitor-cf-cron`
-   - **Expiration**：按需选择（如 90 天或 1 年；到期前需更新一次 Secret）
+   - **Expiration**：按需选择（如 90 天、1 年或个人仓库可选 `No expiration`）
    - **Repository access**：选择 **Only select repositories** → 仅勾选 `Jasmine-0614/a-share-value-monitor`
    - **Permissions → Repository permissions**：
      - **Actions**：选择 **Read and write**
@@ -41,13 +41,13 @@
 6. 进入 **Settings → Trigger Events（或 Triggers）→ Cron Triggers → Add Cron Trigger**：
    - 输入单条表达式：
      ```text
-     0,30 1-6 * * 1-5
+     0,30 1-7 * * 1-5
      ```
    - 点击 **Add** 保存。（Cloudflare 官方说明新增 Cron 约需几分钟至 15 分钟在全球生效。）
 
 ---
 
-## 时点对照表（1 条 Cron 覆盖全部 9 个时点）
+## 时点对照表（1 条 Cron 覆盖全部 10 个时点）
 
 | UTC 触发时刻 | 北京时间（UTC+8） | 动作 |
 | :--- | :--- | :--- |
@@ -63,6 +63,8 @@
 | `05:30` | `13:30` | 跳过（不调用 GitHub） |
 | `06:00` | **`14:00`** | 触发 `slot=14:00` |
 | `06:30` | **`14:30`** | 触发 `slot=14:30`（尾盘抓数 + 尾盘日报） |
+| `07:00` | `15:00` | 跳过（不调用 GitHub） |
+| `07:30` | **`15:30`** | 触发 `slot=15:30`（静默收盘判据抓数，不推送） |
 
 ---
 

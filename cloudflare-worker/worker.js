@@ -2,9 +2,9 @@
  * Cloudflare Workers Cron dispatcher for A-Share Value Monitor.
  *
  * Single Cron Trigger (UTC Mon-Fri):
- *   0,30 1-6 * * 1-5
+ *   0,30 1-7 * * 1-5
  *
- * Maps the 9 exact Asia/Shanghai (UTC+8, no DST) slots 1-to-1 and calls GitHub's
+ * Maps the 10 exact Asia/Shanghai (UTC+8, no DST) slots 1-to-1 and calls GitHub's
  * workflow_dispatch REST API with enforce_window="true" so GitHub Actions still
  * enforces on-time window, trading calendar, and per-slot deduplication guards.
  *
@@ -29,6 +29,7 @@ export const UTC_TO_BJ_SLOT = Object.freeze({
   "05:00": "13:00",
   "06:00": "14:00",
   "06:30": "14:30",
+  "07:30": "15:30",
 });
 
 const DEFAULT_OWNER = "Jasmine-0614";

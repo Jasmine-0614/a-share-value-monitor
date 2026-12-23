@@ -52,7 +52,10 @@ class TestCloudStockMonitor(unittest.TestCase):
             ["600900.SH", "600177.SH"],
         )
         self.assertEqual(monitor.due_stocks_for_slot(stocks, states, "15:00", self.config), [])
-        self.assertEqual(monitor.due_stocks_for_slot(stocks, states, "15:30", self.config), [])
+        self.assertEqual(
+            [s["code"] for s in monitor.due_stocks_for_slot(stocks, states, "15:30", self.config)],
+            ["600900.SH", "600177.SH"],
+        )
 
     def test_gap_down_tier1_to_tier3_merged(self) -> None:
         st = monitor._default_state_for_stock(self.shenhua)
@@ -371,6 +374,102 @@ class TestCloudStockMonitor(unittest.TestCase):
                 self.assertNotIn("12:00", aft_body)
                 self.assertNotIn("600177.SH", aft_body)
                 self.assertNotIn("档位", aft_body)
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+    def test_1430_not_close_check_and_1530_silent_close_check_no_push(self) -> None:
+        import os
+        from unittest import mock
+
+        class _Resp:
+            status = 200
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        sent_payloads: list[dict] = []
+
+        def fake_urlopen(req, timeout=8):
+            sent_payloads.append(json.loads(req.data.decode("utf-8")))
+            return _Resp()
+
+        with tempfile.TemporaryDirectory() as td, mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            base = Path(td)
+            db_path = base / self.config["db_path"]
+            db = monitor.StockMonitorDB(db_path)
+            states = db.load_or_init_states(self.config["stocks"], "2026-12-23 09:00:00")
+            # 601088 Tier 2 with 1 prior close day above fair_high*1.02 (46*1.02=46.92) -> next close >= 47.50 downgrades to Tier 1
+            states["601088.SH"]["current_tier"] = 2
+            states["601088.SH"]["high_recovery_streak"] = 1
+            states["601088.SH"]["last_close_date"] = "2026-12-22"
+            # 600900 Tier 3 -> drops into ideal buy zone [22, 24] at 15:30 (normally triggers immediate Bark!)
+            states["600900.SH"]["current_tier"] = 3
+            states["600177.SH"]["current_tier"] = 1
+            for code, st in states.items():
+                db.save_state(code, st, "2026-12-23 09:00:00")
+            db.close()
+
+            old_env = {k: os.environ.get(k) for k in ("BARK_ENABLED", "BARK_KEY", "BARK_SERVER_URL", "BARK_URL_2", "BARK_EXTRA_URLS")}
+            os.environ["BARK_ENABLED"] = "true"
+            os.environ["BARK_SERVER_URL"] = "https://api.day.app"
+            os.environ["BARK_KEY"] = "PRIMARY_KEY_AAA"
+            os.environ.pop("BARK_URL_2", None)
+            os.environ.pop("BARK_EXTRA_URLS", None)
+
+            try:
+                # 1) 14:30 fetch: 601088 at 47.50 (> 46.92) must NOT trigger close-check downgrade!
+                def f1430(stock, timeout):
+                    if stock["code"] == "601088.SH":
+                        return monitor.QuoteResult("601088.SH", 47.50, 46.00, 46.20, "eastmoney", "2026-12-23 14:30:00", 3.26)
+                    return monitor.QuoteResult("600900.SH", 25.00, 25.50, 24.90, "eastmoney", "2026-12-23 14:30:00", -1.96)
+
+                monitor.run_once(self.config, base, "14:30", dt.date(2026, 12, 23), fetchers={"eastmoney": f1430, "sina": f1430})
+                self.assertEqual(len(sent_payloads), 1)  # 14:30 afternoon report only
+
+                db_mid = monitor.StockMonitorDB(db_path)
+                st_after_1430 = db_mid.load_or_init_states(self.config["stocks"], "2026-12-23 14:31:00")
+                db_mid.close()
+                # Close check did NOT execute at 14:30
+                self.assertEqual(st_after_1430["601088.SH"]["current_tier"], 2)
+                self.assertEqual(st_after_1430["601088.SH"]["high_recovery_streak"], 1)
+                self.assertEqual(st_after_1430["601088.SH"]["last_close_date"], "2026-12-22")
+
+                # 2) 15:30 fetch: triggers close-check downgrade (601088 Tier 2->1 with +3.26%),
+                #    buy-zone entry (600900 -> 23.50), AND primary failover notice — MUST send ZERO Bark pushes!
+                sent_payloads.clear()
+
+                def primary_fail(stock, timeout):
+                    raise monitor.QuoteSourceError("simulated 502 at 15:30")
+
+                def backup_1530(stock, timeout):
+                    if stock["code"] == "601088.SH":
+                        return monitor.QuoteResult("601088.SH", 47.50, 46.00, 46.20, "sina", "2026-12-23 15:00:00", 3.26)
+                    return monitor.QuoteResult("600900.SH", 23.50, 25.50, 23.40, "sina", "2026-12-23 15:00:00", -7.84)
+
+                monitor.run_once(
+                    self.config, base, "15:30", dt.date(2026, 12, 23),
+                    fetchers={"eastmoney": primary_fail, "sina": backup_1530},
+                )
+                self.assertEqual(sent_payloads, [], "15:30 close-check slot must NEVER send any Bark push")
+
+                db_end = monitor.StockMonitorDB(db_path)
+                st_after_1530 = db_end.load_or_init_states(self.config["stocks"], "2026-12-23 15:31:00")
+                aft_window = db_end.get_quotes_by_date_window("2026-12-23", from_slot="12:30", to_slot="14:30")
+                db_end.close()
+
+                # Close-check state updates persisted accurately
+                self.assertEqual(st_after_1530["601088.SH"]["current_tier"], 1)
+                self.assertEqual(st_after_1530["601088.SH"]["high_recovery_streak"], 2)
+                self.assertEqual(st_after_1530["601088.SH"]["last_close_date"], "2026-12-23")
+                self.assertEqual(st_after_1530["601088.SH"]["last_close_price"], 47.5)
+                self.assertEqual(st_after_1530["600900.SH"]["last_close_date"], "2026-12-23")
+                self.assertEqual(st_after_1530["600900.SH"]["last_close_price"], 23.5)
+                # 14:30 report window bounded by to_slot="14:30" never leaks 15:30 quotes
+                for qlist in aft_window.values():
+                    self.assertTrue(all(q["slot_hm"] <= "14:30" for q in qlist))
             finally:
                 for k, v in old_env.items():
                     if v is None:

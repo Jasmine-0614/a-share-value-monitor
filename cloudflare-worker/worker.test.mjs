@@ -6,7 +6,7 @@ import worker, {
   handleScheduled,
 } from "./worker.js";
 
-test("all 9 UTC ticks map 1-to-1 to exact Beijing slots on weekdays", () => {
+test("all 10 UTC ticks map 1-to-1 to exact Beijing slots on weekdays", () => {
   const expected = {
     "01:30": "09:30",
     "02:00": "10:00",
@@ -17,6 +17,7 @@ test("all 9 UTC ticks map 1-to-1 to exact Beijing slots on weekdays", () => {
     "05:00": "13:00",
     "06:00": "14:00",
     "06:30": "14:30",
+    "07:30": "15:30",
   };
   assert.deepEqual(UTC_TO_BJ_SLOT, expected);
 
@@ -31,16 +32,16 @@ test("all 9 UTC ticks map 1-to-1 to exact Beijing slots on weekdays", () => {
   }
 });
 
-test("unmapped ticks (09:00, 11:00, 13:30 CST) and weekends skip without calling fetch", async () => {
+test("unmapped ticks (09:00, 11:00, 13:30, 15:00 CST) and weekends skip without calling fetch", async () => {
   let fetchCalled = 0;
   const mockFetch = async () => {
     fetchCalled += 1;
     return new Response(null, { status: 204 });
   };
 
-  for (const utcHm of ["01:00", "03:00", "05:30", "07:00", "07:30"]) {
+  for (const utcHm of ["01:00", "03:00", "05:30", "07:00", "08:00"]) {
     const res = await handleScheduled(
-      { scheduledTime: Date.parse(`2026-12-23T${utcHm}:00Z`), cron: "0,30 1-6 * * 1-5" },
+      { scheduledTime: Date.parse(`2026-12-23T${utcHm}:00Z`), cron: "0,30 1-7 * * 1-5" },
       { GITHUB_TOKEN: "ghp_dummy_test_token" },
       { fetchFn: mockFetch, sleepFn: async () => {} }
     );
@@ -50,7 +51,7 @@ test("unmapped ticks (09:00, 11:00, 13:30 CST) and weekends skip without calling
 
   // Saturday 2026-12-26 01:30 UTC (09:30 CST)
   const weekendRes = await handleScheduled(
-    { scheduledTime: Date.parse("2026-12-26T01:30:00Z"), cron: "0,30 1-6 * * 1-5" },
+    { scheduledTime: Date.parse("2026-12-26T01:30:00Z"), cron: "0,30 1-7 * * 1-5" },
     { GITHUB_TOKEN: "ghp_dummy_test_token" },
     { fetchFn: mockFetch, sleepFn: async () => {} }
   );
@@ -67,13 +68,13 @@ test("dispatches GitHub workflow_dispatch with string inputs and enforce_window=
   };
 
   const res = await handleScheduled(
-    { scheduledTime: Date.parse("2026-12-23T06:30:00Z"), cron: "0,30 1-6 * * 1-5" },
+    { scheduledTime: Date.parse("2026-12-23T07:30:00Z"), cron: "0,30 1-7 * * 1-5" },
     { GITHUB_TOKEN: "ghp_fake_token_123456" },
     { fetchFn: mockFetch, sleepFn: async () => {} }
   );
 
   assert.equal(res.dispatched, true);
-  assert.equal(res.slot, "14:30");
+  assert.equal(res.slot, "15:30");
   assert.equal(res.status, 204);
   assert.equal(res.attempts, 1);
   assert.equal(calls.length, 1);
@@ -91,7 +92,7 @@ test("dispatches GitHub workflow_dispatch with string inputs and enforce_window=
   assert.deepEqual(body, {
     ref: "main",
     inputs: {
-      slot: "14:30",
+      slot: "15:30",
       dry_run: "false",
       enforce_window: "true",
     },
@@ -114,7 +115,7 @@ test("retries transient 502 error and succeeds on second attempt", async () => {
   };
 
   const res = await handleScheduled(
-    { scheduledTime: Date.parse("2026-12-23T04:00:00Z"), cron: "0,30 1-6 * * 1-5" },
+    { scheduledTime: Date.parse("2026-12-23T04:00:00Z"), cron: "0,30 1-7 * * 1-5" },
     { GITHUB_TOKEN: "ghp_fake_token_123456" },
     { fetchFn: mockFetch, sleepFn: async (ms) => delays.push(ms) }
   );
@@ -135,7 +136,7 @@ test("does not retry 401/403/422 errors and never leaks token in error message",
   await assert.rejects(
     async () => {
       await handleScheduled(
-        { scheduledTime: Date.parse("2026-12-23T01:30:00Z"), cron: "0,30 1-6 * * 1-5" },
+        { scheduledTime: Date.parse("2026-12-23T01:30:00Z"), cron: "0,30 1-7 * * 1-5" },
         { GITHUB_TOKEN: secretToken },
         { fetchFn: mockFetch, sleepFn: async () => {} }
       );
@@ -153,7 +154,7 @@ test("throws clear error when GITHUB_TOKEN secret is missing", async () => {
   await assert.rejects(
     async () => {
       await handleScheduled(
-        { scheduledTime: Date.parse("2026-12-23T01:30:00Z"), cron: "0,30 1-6 * * 1-5" },
+        { scheduledTime: Date.parse("2026-12-23T01:30:00Z"), cron: "0,30 1-7 * * 1-5" },
         {},
         { fetchFn: async () => { throw new Error("should not call fetch"); }, sleepFn: async () => {} }
       );
@@ -167,7 +168,7 @@ test("public HTTP fetch handler is strictly read-only health check and never dis
   assert.equal(getResp.status, 200);
   const data = await getResp.json();
   assert.equal(data.status, "ok");
-  assert.equal(data.slots.length, 9);
+  assert.equal(data.slots.length, 10);
 
   const postResp = await worker.fetch(new Request("https://example.workers.dev/", { method: "POST" }));
   assert.equal(postResp.status, 405);

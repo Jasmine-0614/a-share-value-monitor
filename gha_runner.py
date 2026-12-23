@@ -38,7 +38,7 @@ BEIJING_TZ = ZoneInfo("Asia/Shanghai")
 UTC_TZ = ZoneInfo("UTC")
 
 # Exact 1-to-1 mapping: UTC cron (Mon-Fri) -> Asia/Shanghai candidate slot (UTC+8, no DST).
-# All 9 slots fall on 01:30-06:30 UTC of the SAME calendar weekday (1-5).
+# All 10 slots fall on 01:30-07:30 UTC of the SAME calendar weekday (1-5).
 SCHEDULE_TO_SLOT: dict[str, str] = {
     "30 1 * * 1-5": "09:30",
     "0 2 * * 1-5": "10:00",
@@ -49,12 +49,13 @@ SCHEDULE_TO_SLOT: dict[str, str] = {
     "0 5 * * 1-5": "13:00",
     "0 6 * * 1-5": "14:00",
     "30 6 * * 1-5": "14:30",
+    "30 7 * * 1-5": "15:30",
 }
 
 # Continuous intraday slots (including 14:30) use a strict 10-minute delay cap so late runs
-# never masquerade as on-time intraday snapshots. Lunch-break slots (12:00, 12:30) allow up
-# to 20 minutes while staying safely clear of the next slot (>= 30 min gap).
-STATIONARY_SLOTS: frozenset[str] = frozenset({"12:00", "12:30"})
+# never masquerade as on-time intraday snapshots. Lunch-break (12:00, 12:30) and post-close
+# (15:30) slots allow up to 20 minutes while staying safely clear of other slots.
+STATIONARY_SLOTS: frozenset[str] = frozenset({"12:00", "12:30", "15:30"})
 MAX_EARLY_SECONDS: int = 120
 INTRADAY_MAX_DELAY_SECONDS: int = 600
 STATIONARY_MAX_DELAY_SECONDS: int = 1200

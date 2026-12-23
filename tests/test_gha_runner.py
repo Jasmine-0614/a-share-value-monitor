@@ -103,8 +103,8 @@ class TestGhaRunnerAndWorkflow(unittest.TestCase):
     # ------------------------------------------------------------------
     # 1. Timezone conversion, 9 independent UTC crons, & workflow YAML
     # ------------------------------------------------------------------
-    def test_nine_independent_utc_crons_match_config_and_workflow_yaml(self) -> None:
-        self.assertEqual(len(gha_runner.SCHEDULE_TO_SLOT), 9)
+    def test_ten_independent_utc_crons_match_config_and_workflow_yaml(self) -> None:
+        self.assertEqual(len(gha_runner.SCHEDULE_TO_SLOT), 10)
         self.assertEqual(set(gha_runner.SCHEDULE_TO_SLOT.values()), set(self.config["candidate_slots"]))
 
         # Verify UTC -> Asia/Shanghai conversion on both winter & summer weekdays (no DST in China)
@@ -128,7 +128,7 @@ class TestGhaRunnerAndWorkflow(unittest.TestCase):
         # Verify workflow YAML matches SCHEDULE_TO_SLOT and security/concurrency guardrails
         wf_text = WORKFLOW_PATH.read_text(encoding="utf-8")
         yaml_crons = re.findall(r"-\s+cron:\s*'([^']+)'", wf_text)
-        self.assertEqual(len(yaml_crons), 9)
+        self.assertEqual(len(yaml_crons), 10)
         self.assertEqual(set(yaml_crons), set(gha_runner.SCHEDULE_TO_SLOT.keys()))
         self.assertIn("permissions:\n  contents: write", wf_text)
         self.assertIn("cancel-in-progress: false", wf_text)
@@ -137,7 +137,7 @@ class TestGhaRunnerAndWorkflow(unittest.TestCase):
         self.assertIn("steps.restore.outcome == 'success'", wf_text)
         self.assertIn("!(github.event_name == 'workflow_dispatch' && inputs.dry_run)", wf_text)
 
-        # Verify workflow_dispatch slot options cover all 9 candidate slots
+        # Verify workflow_dispatch slot options cover all 10 candidate slots
         for slot in self.config["candidate_slots"]:
             self.assertIn(f"- '{slot}'", wf_text)
 
@@ -206,18 +206,40 @@ class TestGhaRunnerAndWorkflow(unittest.TestCase):
         self.assertEqual(late_midday.action, "skip")
         self.assertEqual(late_midday.reason, "stale_trigger")
 
-        # Removed legacy 15:00 and 15:30 crons must be rejected as unrecognized_schedule
-        for removed_cron in ("0 7 * * 1-5", "30 7 * * 1-5"):
-            dec_removed = gha_runner.resolve_trigger(
-                event_name="schedule",
-                schedule_expr=removed_cron,
-                manual_slot=None,
-                manual_date=None,
-                now_utc=dt.datetime(2026, 12, 22, 7, 1, 0, tzinfo=ZoneInfo("UTC")),
-                config=self.config,
-            )
-            self.assertEqual(dec_removed.action, "skip")
-            self.assertEqual(dec_removed.reason, "unrecognized_schedule")
+        # Stationary post-close 15:30 CST (07:30 UTC): 19m59s -> run; 20m01s -> stale_trigger
+        ok_close = gha_runner.resolve_trigger(
+            event_name="schedule",
+            schedule_expr="30 7 * * 1-5",
+            manual_slot=None,
+            manual_date=None,
+            now_utc=dt.datetime(2026, 12, 22, 7, 49, 59, tzinfo=ZoneInfo("UTC")),
+            config=self.config,
+        )
+        self.assertEqual(ok_close.action, "run")
+        self.assertEqual(ok_close.slot_hm, "15:30")
+
+        late_close = gha_runner.resolve_trigger(
+            event_name="schedule",
+            schedule_expr="30 7 * * 1-5",
+            manual_slot=None,
+            manual_date=None,
+            now_utc=dt.datetime(2026, 12, 22, 7, 50, 1, tzinfo=ZoneInfo("UTC")),
+            config=self.config,
+        )
+        self.assertEqual(late_close.action, "skip")
+        self.assertEqual(late_close.reason, "stale_trigger")
+
+        # Removed legacy 15:00 cron must still be rejected as unrecognized_schedule
+        dec_removed = gha_runner.resolve_trigger(
+            event_name="schedule",
+            schedule_expr="0 7 * * 1-5",
+            manual_slot=None,
+            manual_date=None,
+            now_utc=dt.datetime(2026, 12, 22, 7, 1, 0, tzinfo=ZoneInfo("UTC")),
+            config=self.config,
+        )
+        self.assertEqual(dec_removed.action, "skip")
+        self.assertEqual(dec_removed.reason, "unrecognized_schedule")
 
         # Early skew > 120s -> early_trigger
         early = gha_runner.resolve_trigger(
@@ -901,7 +923,7 @@ class TestGhaRunnerAndWorkflow(unittest.TestCase):
         worker_path = REPO_ROOT / "cloudflare-worker" / "worker.js"
         worker_text = worker_path.read_text(encoding="utf-8")
         pairs = dict(re.findall(r'"(\d{2}:\d{2})":\s*"(\d{2}:\d{2})"', worker_text))
-        self.assertEqual(len(pairs), 9)
+        self.assertEqual(len(pairs), 10)
         self.assertEqual(set(pairs.values()), set(self.config["candidate_slots"]))
         expected_utc_map = {
             f"{int(expr.split()[1]):02d}:{int(expr.split()[0]):02d}": slot

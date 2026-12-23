@@ -12,7 +12,8 @@ on:
     - cron: '30 4 * * 1-5' # 12:30 Asia/Shanghai (午间日报：推送 12:30 前数据，仅处于/低于合理价值区间)
     - cron: '0 5 * * 1-5'  # 13:00 Asia/Shanghai (低于合理价格均值)
     - cron: '0 6 * * 1-5'  # 14:00 Asia/Shanghai (低于合理价格均值)
-    - cron: '30 6 * * 1-5' # 14:30 Asia/Shanghai (处于/低于合理价值区间抓数 + 收盘判定 + 尾盘日报：12:30 后余下数据)
+    - cron: '30 6 * * 1-5' # 14:30 Asia/Shanghai (处于/低于合理价值区间抓数 + 尾盘日报：12:30 后余下数据)
+    - cron: '30 7 * * 1-5' # 15:30 Asia/Shanghai (静默抓数作为收盘判据，更新连续收盘天数/降档/恢复，不推送)
 
   workflow_dispatch:
     inputs:
@@ -31,6 +32,7 @@ on:
           - '13:00'
           - '14:00'
           - '14:30'
+          - '15:30'
       date:
         description: 'Optional Beijing trade date YYYY-MM-DD (empty = today CST)'
         required: false
