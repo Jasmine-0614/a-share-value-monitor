@@ -68,10 +68,9 @@
 
 ---
 
-## 第三步：验证与后续清理兜底 schedule
+## 第三步：验证运行状态
 
-1. **查看 Worker 运行状态**：在 Cloudflare Dashboard 进入 Worker 的 **Observability / Logs** 或 **Settings → Trigger Events → Cron Events**，下一个交易日 `09:30` 起应看到状态为 `Ok`。
+1. **查看 Worker 运行状态**：在 Cloudflare Dashboard 进入 Worker 的 **Observability / Logs** 或 **Settings → Trigger Events → Cron Events**，交易日 `09:30`～`15:30` 应看到状态为 `Ok`。
 2. **查看 GitHub Actions 触发结果**：在仓库 **Actions → A-Share Value Monitor** 中，准点触发的记录会显示 `Manually run by Jasmine-0614`（API 触发），且日志显示：
    `外部定时触发 workflow_dispatch (enforce_window=true) -> ... 延迟 X s`。
-3. **兜底防重**：在原 GitHub `schedule` 保留期间，若 GitHub 晚几分钟补发，会自动命中 `duplicate_slot` 跳过；若晚几小时补发，会自动命中 `stale_trigger` 跳过，绝不重复推送。
-4. **移除兜底 `schedule`**：等连续 1～2 个交易日确认 Cloudflare Worker 均准点成功触发后，告诉我即可把 `.github/workflows/stock_monitor.yml` 里的 `schedule:` 块删掉，让 Actions 记录更清爽。
+3. **触发方式说明**：`.github/workflows/stock_monitor.yml` 中原有的 GitHub 原生 `schedule:` 兜底已移除，现由 Cloudflare Workers Cron 统一准点触发，仍支持网页端手动 `Run workflow` 调试。

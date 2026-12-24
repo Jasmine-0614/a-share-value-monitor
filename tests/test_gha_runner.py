@@ -125,11 +125,12 @@ class TestGhaRunnerAndWorkflow(unittest.TestCase):
                 self.assertEqual(bj_dt.date(), sample_date, "Must not shift weekday across UTC midnight")
                 self.assertEqual(bj_dt.strftime("%H:%M"), expected_slot)
 
-        # Verify workflow YAML matches SCHEDULE_TO_SLOT and security/concurrency guardrails
+        # Verify workflow YAML uses Cloudflare workflow_dispatch (no delayed native schedule block)
+        # while retaining security/concurrency guardrails and all 10 slot options.
         wf_text = WORKFLOW_PATH.read_text(encoding="utf-8")
         yaml_crons = re.findall(r"-\s+cron:\s*'([^']+)'", wf_text)
-        self.assertEqual(len(yaml_crons), 10)
-        self.assertEqual(set(yaml_crons), set(gha_runner.SCHEDULE_TO_SLOT.keys()))
+        self.assertEqual(yaml_crons, [])
+        self.assertNotIn("\n  schedule:\n", wf_text)
         self.assertIn("permissions:\n  contents: write", wf_text)
         self.assertIn("cancel-in-progress: false", wf_text)
         self.assertIn("GITHUB_EVENT_SCHEDULE: ${{ github.event.schedule }}", wf_text)
