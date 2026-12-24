@@ -147,10 +147,15 @@ def due_stocks_for_slot(
 
 
 def get_level_thresholds(stock: dict[str, Any]) -> dict[str, float]:
+    mos15 = stock.get("mos15")
+    if mos15 is None:
+        mos15 = stock.get("pb_mos15")
+    if mos15 is None:
+        mos15 = stock["pe_mos15"]
     return {
         "L1": float(stock["fair_high"]),
         "L2": float(stock["buy_high"]),
-        "L3": float(stock["pe_mos15"]),
+        "L3": float(mos15),
         "L4": float(stock["buy_low"]),
     }
 

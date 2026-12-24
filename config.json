@@ -120,6 +120,20 @@
       "fair_pe_low": 10,
       "fair_pe_high": 12,
       "initial_tier": 1
+    },
+    {
+      "code": "601398.SH",
+      "name": "工商银行",
+      "eastmoney_secid": "1.601398",
+      "sina_symbol": "sh601398",
+      "valuation_method": "PB",
+      "fair_low": 6.74,
+      "fair_high": 7.87,
+      "fair_mid": 7.305,
+      "buy_low": 6.05,
+      "buy_high": 6.40,
+      "pb_mos15": 6.21,
+      "initial_tier": 1
     }
   ]
 }

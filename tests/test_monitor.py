@@ -23,6 +23,7 @@ class TestCloudStockMonitor(unittest.TestCase):
         self.shenhua = self.stocks_by_code["601088.SH"]
         self.yangtze = self.stocks_by_code["600900.SH"]
         self.youngor = self.stocks_by_code["600177.SH"]
+        self.icbc = self.stocks_by_code["601398.SH"]
 
     def test_no_local_proxy_or_lid_modules_present(self) -> None:
         self.assertFalse((ROOT / "proxy_lid_guard.py").exists())
@@ -38,13 +39,14 @@ class TestCloudStockMonitor(unittest.TestCase):
             "601088.SH": {"current_tier": 1},
             "600900.SH": {"current_tier": 2},
             "600177.SH": {"current_tier": 3},
+            "601398.SH": {"current_tier": 1},
         }
         stocks = self.config["stocks"]
         self.assertEqual([s["code"] for s in monitor.due_stocks_for_slot(stocks, states, "09:30", self.config)], ["600177.SH"])
         self.assertEqual([s["code"] for s in monitor.due_stocks_for_slot(stocks, states, "10:00", self.config)], ["600900.SH"])
         self.assertEqual(
             [s["code"] for s in monitor.due_stocks_for_slot(stocks, states, "12:00", self.config)],
-            ["601088.SH", "600900.SH"],
+            ["601088.SH", "600900.SH", "601398.SH"],
         )
         self.assertEqual(monitor.due_stocks_for_slot(stocks, states, "12:30", self.config), [])
         self.assertEqual(
@@ -228,12 +230,13 @@ class TestCloudStockMonitor(unittest.TestCase):
             sent_payloads.append(json.loads(req.data.decode("utf-8")))
             return _Resp()
 
-        # All 3 stocks remain Tier 1 (> fair_high):
-        # 601088: +0.50% (no push), 600900: -1.00% (push), 600177: +2.20% (push)
+        # All 4 stocks remain Tier 1 (> fair_high):
+        # 601088: +0.50% (no push), 600900: -1.00% (push), 600177: +2.20% (push), 601398: +0.45% (no push)
         quotes_map = {
             "601088.SH": monitor.QuoteResult("601088.SH", 50.25, 50.00, 49.90, "eastmoney", "2026-12-23 12:00:00", 0.50),
             "600900.SH": monitor.QuoteResult("600900.SH", 30.69, 31.00, 30.60, "eastmoney", "2026-12-23 12:00:00", -1.00),
             "600177.SH": monitor.QuoteResult("600177.SH", 9.71, 9.50, 9.48, "eastmoney", "2026-12-23 12:00:00", 2.20),
+            "601398.SH": monitor.QuoteResult("601398.SH", 8.85, 8.81, 8.79, "eastmoney", "2026-12-23 12:00:00", 0.45),
         }
         fetch = lambda stock, timeout: quotes_map[stock["code"]]
 
@@ -249,6 +252,7 @@ class TestCloudStockMonitor(unittest.TestCase):
                 self.assertEqual(len(sent_payloads), 2)
                 bodies = "\n".join(p["body"] for p in sent_payloads)
                 self.assertNotIn("601088.SH", bodies)
+                self.assertNotIn("601398.SH", bodies)
                 self.assertIn("600900.SH", bodies)
                 self.assertIn("-1.00%", bodies)
                 self.assertIn("600177.SH", bodies)
@@ -305,12 +309,13 @@ class TestCloudStockMonitor(unittest.TestCase):
             conn.commit()
             conn.close()
 
-            # Initialize via StockMonitorDB -> triggers migration; set 601088 Tier 2, 600900 Tier 3, 600177 Tier 1
+            # Initialize via StockMonitorDB -> triggers migration; set 601088 Tier 2, 600900 Tier 3, 600177 & 601398 Tier 1
             db = monitor.StockMonitorDB(db_path)
             states = db.load_or_init_states(self.config["stocks"], "2026-12-23 09:00:00")
             states["601088.SH"]["current_tier"] = 2
             states["600900.SH"]["current_tier"] = 3
             states["600177.SH"]["current_tier"] = 1
+            states["601398.SH"]["current_tier"] = 1
             for code, st in states.items():
                 db.save_state(code, st, "2026-12-23 09:00:00")
             db.close()
@@ -332,7 +337,7 @@ class TestCloudStockMonitor(unittest.TestCase):
 
                 f0930 = make_fetcher("09:30", {"600900.SH": (25.50, 26.00)})
                 f1000 = make_fetcher("10:00", {"601088.SH": (45.00, 46.00)})
-                f1200 = make_fetcher("12:00", {"601088.SH": (45.20, 46.00), "600177.SH": (9.52, 9.50)})
+                f1200 = make_fetcher("12:00", {"601088.SH": (45.20, 46.00), "600177.SH": (9.52, 9.50), "601398.SH": (8.83, 8.81)})
                 monitor.run_once(self.config, base, "09:30", dt.date(2026, 12, 23), fetchers={"eastmoney": f0930, "sina": f0930})
                 monitor.run_once(self.config, base, "10:00", dt.date(2026, 12, 23), fetchers={"eastmoney": f1000, "sina": f1000})
                 monitor.run_once(self.config, base, "12:00", dt.date(2026, 12, 23), fetchers={"eastmoney": f1200, "sina": f1200})
@@ -352,6 +357,7 @@ class TestCloudStockMonitor(unittest.TestCase):
                 self.assertIn("10:00 45.00元(-2.17%)", midday_body)
                 self.assertIn("12:00 45.20元(-1.74%)", midday_body)
                 self.assertNotIn("600177.SH", midday_body)
+                self.assertNotIn("601398.SH", midday_body)
                 self.assertNotIn("档位", midday_body)
 
                 # Afternoon quotes (>= 12:30): 13:00 (T3), 14:30 (T2 + T3 + close check + 14:30 report)
@@ -476,6 +482,72 @@ class TestCloudStockMonitor(unittest.TestCase):
                         os.environ.pop(k, None)
                     else:
                         os.environ[k] = v
+
+    def test_icbc_pb_mos15_and_valuation_tiers(self) -> None:
+        self.assertEqual(self.icbc["code"], "601398.SH")
+        self.assertEqual(self.icbc["name"], "工商银行")
+        self.assertEqual(self.icbc["eastmoney_secid"], "1.601398")
+        self.assertEqual(self.icbc["sina_symbol"], "sh601398")
+        self.assertEqual(self.icbc["valuation_method"], "PB")
+        self.assertEqual(
+            monitor.get_level_thresholds(self.icbc),
+            {"L1": 7.87, "L2": 6.40, "L3": 6.21, "L4": 6.05},
+        )
+
+        st = monitor._default_state_for_stock(self.icbc)
+        # 8.83 > 7.87 -> stays Tier 1
+        r0 = monitor.evaluate_price_update(
+            self.icbc, st, price=8.83, trade_date="2026-12-24", timestamp_bj="2026-12-24 12:00:00",
+            is_close_check=False, config=self.config, change_pct=0.23
+        )
+        self.assertEqual(r0.new_state["current_tier"], 1)
+        self.assertEqual(r0.immediate_bark_messages, [])
+
+        # 7.87 <= fair_high (7.87) and >= fair_mid (7.305) -> Tier 2, L1 triggered
+        r1 = monitor.evaluate_price_update(
+            self.icbc, r0.new_state, price=7.87, trade_date="2026-12-25", timestamp_bj="2026-12-25 12:00:00",
+            is_close_check=False, config=self.config, change_pct=-1.50
+        )
+        self.assertEqual(r1.new_state["current_tier"], 2)
+        self.assertTrue(r1.new_state["alerts_active"]["L1"])
+        self.assertFalse(r1.new_state["alerts_active"]["L2"])
+
+        # 6.21 <= pb_mos15 (6.21) & within [6.05, 6.40] -> Tier 3, L2+L3 triggered, immediate buy-zone push
+        r2 = monitor.evaluate_price_update(
+            self.icbc, r1.new_state, price=6.21, trade_date="2026-12-28", timestamp_bj="2026-12-28 10:00:00",
+            is_close_check=False, config=self.config, change_pct=-3.12
+        )
+        self.assertEqual(r2.new_state["current_tier"], 3)
+        self.assertTrue(r2.new_state["alerts_active"]["L2"])
+        self.assertTrue(r2.new_state["alerts_active"]["L3"])
+        self.assertFalse(r2.new_state["alerts_active"]["L4"])
+        self.assertEqual(len(r2.immediate_bark_messages), 1)
+        self.assertIn("处于理想买入区间 [6.05, 6.40]", r2.immediate_bark_messages[0])
+        self.assertIn("低于合理价格均值", r2.immediate_bark_messages[0])
+
+        # 6.04 < buy_low (6.05) -> L4 triggered, immediate breach push
+        r3 = monitor.evaluate_price_update(
+            self.icbc, r2.new_state, price=6.04, trade_date="2026-12-28", timestamp_bj="2026-12-28 10:30:00",
+            is_close_check=False, config=self.config, change_pct=-5.77
+        )
+        self.assertTrue(r3.new_state["alerts_active"]["L4"])
+        self.assertEqual(len(r3.immediate_bark_messages), 1)
+        self.assertIn("跌破理想买入区间（下限 6.05元）", r3.immediate_bark_messages[0])
+
+        # Two consecutive closes strictly above 7.87 * 1.02 = 8.0274 -> auto-downgrade to Tier 1 & recover all alerts
+        c1 = monitor.evaluate_price_update(
+            self.icbc, r3.new_state, price=8.05, trade_date="2026-12-29", timestamp_bj="2026-12-29 15:30:00",
+            is_close_check=True, config=self.config, change_pct=2.00
+        )
+        self.assertEqual(c1.new_state["current_tier"], 3)
+        self.assertEqual(c1.new_state["high_recovery_streak"], 1)
+
+        c2 = monitor.evaluate_price_update(
+            self.icbc, c1.new_state, price=8.06, trade_date="2026-12-30", timestamp_bj="2026-12-30 15:30:00",
+            is_close_check=True, config=self.config, change_pct=0.12
+        )
+        self.assertEqual(c2.new_state["current_tier"], 1)
+        self.assertFalse(any(c2.new_state["alerts_active"].values()))
 
 
 if __name__ == "__main__":

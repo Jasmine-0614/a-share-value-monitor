@@ -366,9 +366,10 @@ class TestGhaRunnerAndWorkflow(unittest.TestCase):
             fetchers={"eastmoney": fake_fetch, "sina": fake_fetch},
             calendar_checker=self._offline_calendar,
         )
+        n_stocks = len(self.config["stocks"])
         self.assertEqual(res1["exit_code"], 0)
         self.assertEqual(res1["status"], "completed")
-        self.assertEqual(len(fetch_calls), 3)
+        self.assertEqual(len(fetch_calls), n_stocks)
 
         # Duplicate 12:00 schedule trigger (even if force_rerun=True on schedule, schedule ignores force_rerun)
         res2 = gha_runner.execute_run(
@@ -383,7 +384,7 @@ class TestGhaRunnerAndWorkflow(unittest.TestCase):
         )
         self.assertEqual(res2["exit_code"], 0)
         self.assertEqual(res2["status"], "skipped_duplicate")
-        self.assertEqual(len(fetch_calls), 3)
+        self.assertEqual(len(fetch_calls), n_stocks)
 
         # SQLite fallback dedup: remove runner_state.json, verify 12:00 is still detected via quotes table
         (self.tmp_dir / "data" / "runner_state.json").unlink()
@@ -398,7 +399,7 @@ class TestGhaRunnerAndWorkflow(unittest.TestCase):
         )
         self.assertEqual(res3["status"], "skipped_duplicate")
         self.assertIn("sqlite_quotes", res3["detail"])
-        self.assertEqual(len(fetch_calls), 3)
+        self.assertEqual(len(fetch_calls), n_stocks)
 
         # Run 14:30 once -> sends 1 afternoon report Bark (601088 is Tier 2); duplicate 14:30 -> 0 extra Bark
         res_1430 = gha_runner.execute_run(
@@ -515,7 +516,7 @@ class TestGhaRunnerAndWorkflow(unittest.TestCase):
 
         # Run a mocked live 12:00 execution that upgrades 中国神华 (601088.SH) to Tier 2 (price 45.0 <= 46.0)
         def fake_fetch(stock, timeout):
-            prices = {"601088.SH": 45.0, "600900.SH": 30.5, "600177.SH": 9.3}
+            prices = {"601088.SH": 45.0, "600900.SH": 30.5, "600177.SH": 9.3, "601398.SH": 8.83}
             return monitor.QuoteResult(stock["code"], prices[stock["code"]], 46.0, 44.8, "eastmoney", "2026-12-22 12:00:05")
 
         res = gha_runner.execute_run(
@@ -579,6 +580,7 @@ class TestGhaRunnerAndWorkflow(unittest.TestCase):
         db_b.close()
         self.assertEqual(states_b["601088.SH"]["current_tier"], 2)
         self.assertEqual(states_b["600900.SH"]["current_tier"], 1)
+        self.assertEqual(states_b["601398.SH"]["current_tier"], 1)
 
         # Simulate concurrent push conflict: verify non-fast-forward is rejected (no force overwrite!)
         stale_clone = self.tmp_dir / "stale_clone"
@@ -643,12 +645,14 @@ class TestGhaRunnerAndWorkflow(unittest.TestCase):
         )
         self.assertEqual(res_failover["exit_code"], 0)
         self.assertEqual(res_failover["status"], "completed")
-        # 3 stocks fail primary -> 3 failover notices + 1 consecutive-3-failure alert on the 3rd stock = 4 notices
-        self.assertEqual(len(bark_payloads), 4)
+        n_stocks = len(self.config["stocks"])
+        fail_threshold = int(self.config["data_sources"]["consecutive_failure_alert_threshold"])
+        expected_consec = max(0, n_stocks - fail_threshold + 1)
+        self.assertEqual(len(bark_payloads), n_stocks + expected_consec)
         failover_msgs = [p["body"] for p in bark_payloads if "【通道切换】" in p["body"]]
         consec_msgs = [p["body"] for p in bark_payloads if "【数据源异常】" in p["body"]]
-        self.assertEqual(len(failover_msgs), 3)
-        self.assertEqual(len(consec_msgs), 1)
+        self.assertEqual(len(failover_msgs), n_stocks)
+        self.assertEqual(len(consec_msgs), expected_consec)
         for p in bark_payloads:
             self.assertNotIn(fake_secret, p["body"])
             self.assertIn("***REDACTED***", p["body"])
@@ -668,7 +672,7 @@ class TestGhaRunnerAndWorkflow(unittest.TestCase):
         )
         self.assertEqual(res_dual["exit_code"], 1)
         self.assertEqual(res_dual["status"], "failed_dual_source")
-        self.assertEqual(res_dual["dual_source_failures"], 3)
+        self.assertEqual(res_dual["dual_source_failures"], n_stocks)
         self.assertTrue(res_dual["state_dirty"])
 
         # Slot 2026-12-23|12:00 must NOT be locked in completed_slots so retry is allowed
