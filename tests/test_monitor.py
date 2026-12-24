@@ -61,7 +61,7 @@ class TestCloudStockMonitor(unittest.TestCase):
         self.assertEqual(monitor.due_stocks_for_slot(stocks, states, "15:00", self.config), [])
         self.assertEqual(
             [s["code"] for s in monitor.due_stocks_for_slot(stocks, states, "15:30", self.config)],
-            ["600900.SH", "600177.SH", "600036.SH"],
+            ["601088.SH", "600900.SH", "600177.SH", "601398.SH", "600036.SH"],
         )
 
     def test_gap_down_tier1_to_tier3_merged(self) -> None:
@@ -467,23 +467,30 @@ class TestCloudStockMonitor(unittest.TestCase):
                 self.assertEqual(st_after_1430["601088.SH"]["high_recovery_streak"], 1)
                 self.assertEqual(st_after_1430["601088.SH"]["last_close_date"], "2026-12-22")
 
-                # 2) 15:30 fetch: triggers close-check downgrade (601088 Tier 2->1 with +3.26%),
-                #    buy-zone entry (600900 -> 23.50), AND primary failover notice — MUST send ZERO Bark pushes!
+                # 2) 15:30 fetch (all 5 stocks above buy_high & mos15):
+                #    triggers close-check downgrade (601088 Tier 2->1 with +3.26%) AND primary failover notice
+                #    -> MUST send ZERO Bark pushes!
                 sent_payloads.clear()
 
                 def primary_fail(stock, timeout):
                     raise monitor.QuoteSourceError("simulated 502 at 15:30")
 
                 def backup_1530(stock, timeout):
-                    if stock["code"] == "601088.SH":
-                        return monitor.QuoteResult("601088.SH", 47.50, 46.00, 46.20, "sina", "2026-12-23 15:00:00", 3.26)
-                    return monitor.QuoteResult("600900.SH", 23.50, 25.50, 23.40, "sina", "2026-12-23 15:00:00", -7.84)
+                    prices = {
+                        "601088.SH": (47.50, 46.00, 3.26),
+                        "600900.SH": (25.10, 25.50, -1.57),
+                        "600177.SH": (9.50, 9.30, 2.15),
+                        "601398.SH": (8.90, 8.80, 1.14),
+                        "600036.SH": (47.20, 46.50, 1.51),
+                    }
+                    p, pc, pct = prices[stock["code"]]
+                    return monitor.QuoteResult(stock["code"], p, pc, p - 0.1, "sina", "2026-12-23 15:00:00", pct)
 
                 monitor.run_once(
                     self.config, base, "15:30", dt.date(2026, 12, 23),
                     fetchers={"eastmoney": primary_fail, "sina": backup_1530},
                 )
-                self.assertEqual(sent_payloads, [], "15:30 close-check slot must NEVER send any Bark push")
+                self.assertEqual(sent_payloads, [], "Normal 15:30 close check (outside buy-zone/MOS15) must send ZERO Bark pushes")
 
                 db_end = monitor.StockMonitorDB(db_path)
                 st_after_1530 = db_end.load_or_init_states(self.config["stocks"], "2026-12-23 15:31:00")
@@ -496,10 +503,130 @@ class TestCloudStockMonitor(unittest.TestCase):
                 self.assertEqual(st_after_1530["601088.SH"]["last_close_date"], "2026-12-23")
                 self.assertEqual(st_after_1530["601088.SH"]["last_close_price"], 47.5)
                 self.assertEqual(st_after_1530["600900.SH"]["last_close_date"], "2026-12-23")
-                self.assertEqual(st_after_1530["600900.SH"]["last_close_price"], 23.5)
+                self.assertEqual(st_after_1530["600900.SH"]["last_close_price"], 25.1)
                 # 14:30 report window bounded by to_slot="14:30" never leaks 15:30 quotes
                 for qlist in aft_window.values():
                     self.assertTrue(all(q["slot_hm"] <= "14:30" for q in qlist))
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+    def test_1530_conditional_push_for_all_stocks_buy_zone_and_mos15(self) -> None:
+        import os
+        from unittest import mock
+
+        class _Resp:
+            status = 200
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        sent_payloads: list[dict] = []
+
+        def fake_urlopen(req, timeout=8):
+            sent_payloads.append(json.loads(req.data.decode("utf-8")))
+            return _Resp()
+
+        with tempfile.TemporaryDirectory() as td, mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            base = Path(td)
+            db_path = base / self.config["db_path"]
+            db = monitor.StockMonitorDB(db_path)
+            states = db.load_or_init_states(self.config["stocks"], "2026-12-25 09:00:00")
+            # Scenario setup across all 5 stocks:
+            # - 601088.SH (Tier 1): 12:00 above fair_high (50.00), 15:30 plunges to 34.50 (< buy_low 35 & <= pe_mos15 36.98) -> PUSH!
+            states["601088.SH"]["current_tier"] = 1
+            # - 600900.SH (Tier 3): 14:30 at 25.00 (not buy/mos15), 15:30 drops to 23.50 (in [22,24] & <= pe_mos15 23.58) -> PUSH!
+            states["600900.SH"]["current_tier"] = 3
+            # - 601398.SH (Tier 1): 12:00 at 8.80, 15:30 drops to 6.30 (in [6.05,6.40], > pb_mos15 6.21) -> PUSH (buy zone only)!
+            states["601398.SH"]["current_tier"] = 1
+            # - 600036.SH (Tier 3, already in_zone from yesterday -> 0 intraday immediate push today!):
+            #   14:30 daily report quote at 39.50 (already in buy zone [37,40]), 15:30 at 37.50 -> NO PUSH (Clause 2: prior report quote hit)!
+            states["600036.SH"]["current_tier"] = 3
+            states["600036.SH"]["buy_zone_state"] = "in_zone"
+            # - 600177.SH (Tier 3): 10:30 triggered immediate buy-zone push (7.30), 14:30 bounced to 7.60, 15:30 drops to 7.10 -> NO PUSH (Clause 2 & 3)!
+            states["600177.SH"]["current_tier"] = 3
+            for code, st in states.items():
+                db.save_state(code, st, "2026-12-25 09:00:00")
+            db.close()
+
+            old_env = {k: os.environ.get(k) for k in ("BARK_ENABLED", "BARK_KEY", "BARK_SERVER_URL", "BARK_URL_2", "BARK_EXTRA_URLS")}
+            os.environ["BARK_ENABLED"] = "true"
+            os.environ["BARK_SERVER_URL"] = "https://api.day.app"
+            os.environ["BARK_KEY"] = "PRIMARY_KEY_1530"
+            os.environ.pop("BARK_URL_2", None)
+            os.environ.pop("BARK_EXTRA_URLS", None)
+
+            try:
+                def make_fetcher(slot_hm: str, price_map: dict[str, tuple[float, float]]):
+                    def _f(stock, timeout):
+                        p, pc = price_map[stock["code"]]
+                        return monitor.QuoteResult(stock["code"], p, pc, p - 0.1, "eastmoney", f"2026-12-25 {slot_hm}:00")
+                    return _f
+
+                # 10:30 (Tier 3: 600900, 600177, 600036): 600177 triggers intraday buy-zone push; 600036 already in_zone so no push
+                f1030 = make_fetcher("10:30", {"600900.SH": (25.20, 25.50), "600177.SH": (7.30, 7.60), "600036.SH": (40.50, 41.00)})
+                monitor.run_once(self.config, base, "10:30", dt.date(2026, 12, 25), fetchers={"eastmoney": f1030, "sina": f1030})
+                # Note: 600036 went to 40.50 above buy_high (resetting buy_zone_state to none), let's make 14:30 put 600036 in buy zone without push:
+                # Re-set 600036 buy_zone_state="in_zone" before 14:30 to specifically test Clause 2 alone (prior report quote in buy zone, zero intraday pushes!)
+                db_fix = monitor.StockMonitorDB(db_path)
+                st_fix = db_fix.load_or_init_states(self.config["stocks"], "2026-12-25 11:00:00")
+                st_fix["600036.SH"]["buy_zone_state"] = "in_zone"
+                db_fix.save_state("600036.SH", st_fix["600036.SH"], "2026-12-25 11:00:00")
+                db_fix.close()
+
+                # 12:00 (Tier 1: 601088, 601398): both above fair_high
+                f1200 = make_fetcher("12:00", {"601088.SH": (50.00, 49.80), "601398.SH": (8.80, 8.78)})
+                monitor.run_once(self.config, base, "12:00", dt.date(2026, 12, 25), fetchers={"eastmoney": f1200, "sina": f1200})
+
+                # 14:30 (Tier 3: 600900=25.00, 600177=7.60, 600036=39.50 in buy zone -> appears in daily report, 0 immediate push for 600036)
+                f1430 = make_fetcher("14:30", {"600900.SH": (25.00, 25.50), "600177.SH": (7.60, 7.60), "600036.SH": (39.50, 41.00)})
+                monitor.run_once(self.config, base, "14:30", dt.date(2026, 12, 25), fetchers={"eastmoney": f1430, "sina": f1430})
+
+                # Verify 600036 has NO intraday immediate push events in DB (so ONLY Clause 2 blocks it at 15:30)
+                db_chk = monitor.StockMonitorDB(db_path)
+                self.assertFalse(db_chk.has_today_buy_or_mos15_push("2026-12-25", "600036.SH"))
+                self.assertTrue(db_chk.has_today_buy_or_mos15_push("2026-12-25", "600177.SH"))
+                db_chk.close()
+
+                # Now run 15:30 for ALL 5 stocks:
+                sent_payloads.clear()
+                f1530 = make_fetcher(
+                    "15:30",
+                    {
+                        "601088.SH": (34.50, 49.80),  # below buy_low (35.0) & <= pe_mos15 (36.98) -> PUSH
+                        "600900.SH": (23.50, 25.50),  # in [22.0, 24.0] & <= pe_mos15 (23.58) -> PUSH
+                        "601398.SH": (6.30, 8.78),    # in [6.05, 6.40], > pb_mos15 (6.21) -> PUSH
+                        "600036.SH": (37.50, 41.00),  # blocked by Clause 2 (14:30 report had 39.50 in buy zone) -> NO PUSH
+                        "600177.SH": (7.10, 7.60),    # blocked by Clause 2 & 3 (10:30 had 7.30 + immediate push) -> NO PUSH
+                    },
+                )
+                monitor.run_once(self.config, base, "15:30", dt.date(2026, 12, 25), fetchers={"eastmoney": f1530, "sina": f1530})
+
+                self.assertEqual(len(sent_payloads), 3)
+                by_code = {}
+                for p in sent_payloads:
+                    for code in ("601088.SH", "600900.SH", "601398.SH", "600036.SH", "600177.SH"):
+                        if code in p["body"]:
+                            by_code[code] = p["body"]
+
+                self.assertEqual(set(by_code.keys()), {"601088.SH", "600900.SH", "601398.SH"})
+                # 601088: 跌破理想买入区间 + PE法15%安全边际
+                self.assertIn("跌破理想买入区间（下限 35.00元）", by_code["601088.SH"])
+                self.assertIn("小于等于PE法15%安全边际 36.98元", by_code["601088.SH"])
+                # 600900: 处于理想买入区间 + PE法15%安全边际
+                self.assertIn("处于理想买入区间 [22.00, 24.00]", by_code["600900.SH"])
+                self.assertIn("小于等于PE法15%安全边际 23.58元", by_code["600900.SH"])
+                # 601398: 处于理想买入区间 only (6.30 > 6.21)
+                self.assertIn("处于理想买入区间 [6.05, 6.40]", by_code["601398.SH"])
+                self.assertNotIn("15%安全边际", by_code["601398.SH"])
+
+                # Also verify Clause 3 standalone: a stock with an intraday push event but NO prior quote in buy zone
+                # (e.g., manual replay of 15:30) does NOT double-push
+                sent_payloads.clear()
+                monitor.run_once(self.config, base, "15:30", dt.date(2026, 12, 25), fetchers={"eastmoney": f1530, "sina": f1530})
+                self.assertEqual(sent_payloads, [])
             finally:
                 for k, v in old_env.items():
                     if v is None:

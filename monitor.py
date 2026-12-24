@@ -167,6 +167,28 @@ def get_level_thresholds(stock: dict[str, Any]) -> dict[str, float]:
     }
 
 
+def is_in_buy_zone_or_mos15(stock: dict[str, Any], price: float) -> bool:
+    """判断价格是否处于/跌破理想买入区间（<= buy_high）或小于等于 15% 安全边际阈值。"""
+    buy_high = float(stock["buy_high"])
+    _, mos_price = get_mos15_info(stock)
+    return price <= buy_high or price <= mos_price
+
+
+def describe_buy_zone_or_mos15(stock: dict[str, Any], price: float) -> str:
+    """生成明确标明理想买入区间与 15% 安全边际触发情况的描述文案。"""
+    buy_low = float(stock["buy_low"])
+    buy_high = float(stock["buy_high"])
+    mos_method, mos_price = get_mos15_info(stock)
+    parts: list[str] = []
+    if price < buy_low:
+        parts.append(f"跌破理想买入区间（下限 {buy_low:.2f}元）")
+    elif price <= buy_high:
+        parts.append(f"处于理想买入区间 [{buy_low:.2f}, {buy_high:.2f}]")
+    if price <= mos_price:
+        parts.append(f"小于等于{mos_method}15%安全边际 {mos_price:.2f}元")
+    return "，且".join(parts)
+
+
 def _level_triggered(level: str, price: float, threshold: float) -> bool:
     if level == "L4":
         return price < threshold
@@ -540,6 +562,19 @@ class StockMonitorDB:
             (trade_date, code, event_type, mask_secrets(message), now_str),
         )
         self.conn.commit()
+
+    def has_today_buy_or_mos15_push(self, trade_date: str, code: str) -> bool:
+        """检查标的当日是否已产生理想买入区间或 15% 安全边际推送记录。"""
+        row = self.conn.execute(
+            """
+            SELECT 1 FROM events
+            WHERE trade_date = ? AND code = ?
+              AND event_type IN ('ideal_buy_zone', 'mos15_alert', 'close_buy_or_mos15_alert')
+            LIMIT 1
+            """,
+            (trade_date, code),
+        ).fetchone()
+        return row is not None
 
     def update_source_health(self, source_name: str, ok: bool, error: Optional[str], now_str: str) -> tuple[int, int]:
         row = self.conn.execute(
@@ -957,7 +992,15 @@ def run_once(
         tier1_move_threshold = float(config.get("tier1_move_alert_pct", 1.0))
         immediate_alerts: list[str] = []
         tier1_move_alerts: list[str] = []
+        close_buy_or_mos15_alerts: list[str] = []
         source_notices: list[str] = []
+
+        # 15:30 静默收盘抓数前，先快照当日盘中/日报抓数与当日已触发的买入区间/15%安全边际推送记录
+        prior_quotes_by_code: dict[str, list[dict[str, Any]]] = {}
+        prior_push_flags: dict[str, bool] = {}
+        if is_silent_slot and is_close_check and due and not dry_run:
+            prior_quotes_by_code = db.get_quotes_by_date_window(trade_date_str, before_slot=slot_hm)
+            prior_push_flags = {s["code"]: db.has_today_buy_or_mos15_push(trade_date_str, s["code"]) for s in due}
 
         if due and not dry_run:
             ds_cfg = config.get("data_sources", {})
@@ -1006,11 +1049,35 @@ def run_once(
                         db.record_event(trade_date_str, stock["code"], "tier1_move_alert", move_msg, now_str)
                         tier1_move_alerts.append(move_msg)
 
+                # 全标的 15:30 收盘兜底推送：
+                # 1) 15:30 抓数处于/跌破理想买入区间或 <= 15% 安全边际阈值；
+                # 2) 当日此前日报/盘中抓数均未处于理想买入区间或 <= 15% 安全边际阈值；
+                # 3) 当日未发送过理想买入区间或 <= 15% 安全边际阈值的即时推送。
+                if is_silent_slot and is_close_check and is_in_buy_zone_or_mos15(stock, q.price):
+                    prior_hit = any(
+                        is_in_buy_zone_or_mos15(stock, pq["price"])
+                        for pq in prior_quotes_by_code.get(stock["code"], [])
+                    )
+                    if not prior_hit and not prior_push_flags.get(stock["code"], False):
+                        cond_desc = describe_buy_zone_or_mos15(stock, q.price)
+                        cur_val_label = tier_label(int(ev.new_state["current_tier"]))
+                        close_msg = (
+                            f"【收盘触及提醒】{stock['name']}({stock['code']}) {slot_hm}收盘抓数 {q.price:.2f}元"
+                            f"（涨跌幅 {format_change_pct(q.change_pct)}），{cond_desc}，"
+                            f"当前估值：{cur_val_label}（北京时间 {q.quote_time}）"
+                        )
+                        db.record_event(trade_date_str, stock["code"], "close_buy_or_mos15_alert", close_msg, now_str)
+                        close_buy_or_mos15_alerts.append(close_msg)
+
         if is_silent_slot:
+            for msg in close_buy_or_mos15_alerts:
+                res = send_bark_notification("StockMonitor 收盘重要提醒", msg, config, dry_run=dry_run)
+                logger.info("Bark %s 收盘触及通知结果: %s", slot_hm, mask_secrets(str(res)))
             suppressed = len(immediate_alerts) + len(source_notices) + len(tier1_move_alerts)
             logger.info(
-                "时点 %s 为静默收盘判据抓数（无需推送），已完成收盘核实与状态更新，跳过 %d 条 Bark 推送。",
+                "时点 %s 为静默收盘判据抓数，已完成收盘核实与状态更新；发送收盘触及推送 %d 条，跳过其余 Bark 推送 %d 条。",
                 slot_hm,
+                len(close_buy_or_mos15_alerts),
                 suppressed,
             )
             return 0
