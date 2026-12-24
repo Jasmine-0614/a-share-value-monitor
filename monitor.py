@@ -146,16 +146,23 @@ def due_stocks_for_slot(
     return due
 
 
+def get_mos15_info(stock: dict[str, Any]) -> tuple[str, float]:
+    """返回标的的 15% 安全边际估值方法标签（PE法/PB法）与阈值价格。"""
+    if stock.get("pb_mos15") is not None:
+        return "PB法", float(stock["pb_mos15"])
+    if stock.get("pe_mos15") is not None:
+        return "PE法", float(stock["pe_mos15"])
+    method = str(stock.get("valuation_method", "")).strip()
+    label = f"{method}法" if method and not method.endswith("法") else method
+    return label, float(stock["mos15"])
+
+
 def get_level_thresholds(stock: dict[str, Any]) -> dict[str, float]:
-    mos15 = stock.get("mos15")
-    if mos15 is None:
-        mos15 = stock.get("pb_mos15")
-    if mos15 is None:
-        mos15 = stock["pe_mos15"]
+    _, mos15 = get_mos15_info(stock)
     return {
         "L1": float(stock["fair_high"]),
         "L2": float(stock["buy_high"]),
-        "L3": float(mos15),
+        "L3": mos15,
         "L4": float(stock["buy_low"]),
     }
 
@@ -310,11 +317,14 @@ def evaluate_price_update(
     # 3) 四级预警触发（跳空穿多级合并为 1 条，去重）
     thresholds = get_level_thresholds(stock)
     newly_triggered: list[str] = []
+    l3_newly_triggered = False
     for lv in ALERT_LEVELS:
         th = thresholds[lv]
         if _level_triggered(lv, price, th) and not s["alerts_active"].get(lv):
             s["alerts_active"][lv] = True
             s["alert_recovery_streaks"][lv] = 0
+            if lv == "L3":
+                l3_newly_triggered = True
             newly_triggered.append(f"{lv}(≤{th:.2f})" if lv != "L4" else f"{lv}(<{th:.2f})")
     if newly_triggered:
         events.append(
@@ -327,6 +337,8 @@ def evaluate_price_update(
         )
 
     # 4) 理想买入区间即时 Bark 推送（状态去重）
+    cur_val_label = tier_label(int(s["current_tier"]))
+    pct_str = format_change_pct(s.get("last_change_pct"))
     old_buy_state = s.get("buy_zone_state", "none")
     if price < buy_low:
         new_buy_state = "below_low"
@@ -337,8 +349,6 @@ def evaluate_price_update(
 
     if new_buy_state != old_buy_state:
         s["buy_zone_state"] = new_buy_state
-        cur_val_label = tier_label(int(s["current_tier"]))
-        pct_str = format_change_pct(s.get("last_change_pct"))
         if new_buy_state == "in_zone":
             msg = (
                 f"【处于理想买入区间】{name}({code}) 现价 {price:.2f}元（涨跌幅 {pct_str}），"
@@ -355,6 +365,17 @@ def evaluate_price_update(
             )
             immediate_msgs.append(msg)
             events.append({"type": "ideal_buy_zone", "code": code, "zone": "below_low", "message": msg})
+
+    # 5) 15% 安全边际（L3）即时 Bark 推送（与 L3 预警去重及连续 2 日收盘 +2% 恢复联动，对所有标的生效）
+    if l3_newly_triggered:
+        mos_method, mos_price = get_mos15_info(stock)
+        mos_msg = (
+            f"【触及15%安全边际】{name}({code}) 现价 {price:.2f}元（涨跌幅 {pct_str}），"
+            f"小于等于{mos_method}15%安全边际 {mos_price:.2f}元，"
+            f"当前估值：{cur_val_label}（北京时间 {timestamp_bj}）"
+        )
+        immediate_msgs.append(mos_msg)
+        events.append({"type": "mos15_alert", "code": code, "method": mos_method, "threshold": mos_price, "message": mos_msg})
 
     return EvaluationResult(new_state=s, events=events, immediate_bark_messages=immediate_msgs)
 

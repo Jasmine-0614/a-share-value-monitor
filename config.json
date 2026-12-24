@@ -134,6 +134,20 @@
       "buy_high": 6.40,
       "pb_mos15": 6.21,
       "initial_tier": 1
+    },
+    {
+      "code": "600036.SH",
+      "name": "招商银行",
+      "eastmoney_secid": "1.600036",
+      "sina_symbol": "sh600036",
+      "valuation_method": "PB",
+      "fair_low": 42.18,
+      "fair_high": 46.87,
+      "fair_mid": 44.525,
+      "buy_low": 37.0,
+      "buy_high": 40.0,
+      "pb_mos15": 37.85,
+      "initial_tier": 3
     }
   ]
 }

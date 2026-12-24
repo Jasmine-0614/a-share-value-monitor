@@ -24,6 +24,7 @@ class TestCloudStockMonitor(unittest.TestCase):
         self.yangtze = self.stocks_by_code["600900.SH"]
         self.youngor = self.stocks_by_code["600177.SH"]
         self.icbc = self.stocks_by_code["601398.SH"]
+        self.cmb = self.stocks_by_code["600036.SH"]
 
     def test_no_local_proxy_or_lid_modules_present(self) -> None:
         self.assertFalse((ROOT / "proxy_lid_guard.py").exists())
@@ -40,9 +41,13 @@ class TestCloudStockMonitor(unittest.TestCase):
             "600900.SH": {"current_tier": 2},
             "600177.SH": {"current_tier": 3},
             "601398.SH": {"current_tier": 1},
+            "600036.SH": {"current_tier": 3},
         }
         stocks = self.config["stocks"]
-        self.assertEqual([s["code"] for s in monitor.due_stocks_for_slot(stocks, states, "09:30", self.config)], ["600177.SH"])
+        self.assertEqual(
+            [s["code"] for s in monitor.due_stocks_for_slot(stocks, states, "09:30", self.config)],
+            ["600177.SH", "600036.SH"],
+        )
         self.assertEqual([s["code"] for s in monitor.due_stocks_for_slot(stocks, states, "10:00", self.config)], ["600900.SH"])
         self.assertEqual(
             [s["code"] for s in monitor.due_stocks_for_slot(stocks, states, "12:00", self.config)],
@@ -51,12 +56,12 @@ class TestCloudStockMonitor(unittest.TestCase):
         self.assertEqual(monitor.due_stocks_for_slot(stocks, states, "12:30", self.config), [])
         self.assertEqual(
             [s["code"] for s in monitor.due_stocks_for_slot(stocks, states, "14:30", self.config)],
-            ["600900.SH", "600177.SH"],
+            ["600900.SH", "600177.SH", "600036.SH"],
         )
         self.assertEqual(monitor.due_stocks_for_slot(stocks, states, "15:00", self.config), [])
         self.assertEqual(
             [s["code"] for s in monitor.due_stocks_for_slot(stocks, states, "15:30", self.config)],
-            ["600900.SH", "600177.SH"],
+            ["600900.SH", "600177.SH", "600036.SH"],
         )
 
     def test_gap_down_tier1_to_tier3_merged(self) -> None:
@@ -125,11 +130,14 @@ class TestCloudStockMonitor(unittest.TestCase):
         )
         alert_evs = [e for e in r1.events if e["type"] == "alert_triggered"]
         self.assertEqual(len(alert_evs), 1)
-        self.assertEqual(len(r1.immediate_bark_messages), 1)
+        # 7.10 is in ideal buy zone [7.00, 7.50] AND <= pe_mos15 (7.11) -> 2 immediate messages
+        self.assertEqual(len(r1.immediate_bark_messages), 2)
         self.assertIn("处于理想买入区间", r1.immediate_bark_messages[0])
         self.assertIn("-2.47%", r1.immediate_bark_messages[0])
         self.assertIn("低于合理价格均值", r1.immediate_bark_messages[0])
         self.assertNotIn("档位3", r1.immediate_bark_messages[0])
+        self.assertIn("触及15%安全边际", r1.immediate_bark_messages[1])
+        self.assertIn("PE法15%安全边际 7.11元", r1.immediate_bark_messages[1])
 
         r2 = monitor.evaluate_price_update(
             self.youngor, r1.new_state, price=7.08, trade_date="2026-12-23", timestamp_bj="2026-12-23 11:30:00",
@@ -137,7 +145,7 @@ class TestCloudStockMonitor(unittest.TestCase):
         )
         self.assertEqual(r2.immediate_bark_messages, [])
 
-        # Break below buy_low -> 跌破理想买入区间
+        # Break below buy_low -> 跌破理想买入区间 (L3 already active so no duplicate mos15 push)
         r2_below = monitor.evaluate_price_update(
             self.youngor, r2.new_state, price=6.80, trade_date="2026-12-23", timestamp_bj="2026-12-23 13:00:00",
             is_close_check=False, config=self.config, change_pct=-6.59
@@ -230,13 +238,14 @@ class TestCloudStockMonitor(unittest.TestCase):
             sent_payloads.append(json.loads(req.data.decode("utf-8")))
             return _Resp()
 
-        # All 4 stocks remain Tier 1 (> fair_high):
-        # 601088: +0.50% (no push), 600900: -1.00% (push), 600177: +2.20% (push), 601398: +0.45% (no push)
+        # All 5 stocks explicitly set to Tier 1 (> fair_high):
+        # 601088: +0.50% (no), 600900: -1.00% (push), 600177: +2.20% (push), 601398: +0.45% (no), 600036: +0.30% (no)
         quotes_map = {
             "601088.SH": monitor.QuoteResult("601088.SH", 50.25, 50.00, 49.90, "eastmoney", "2026-12-23 12:00:00", 0.50),
             "600900.SH": monitor.QuoteResult("600900.SH", 30.69, 31.00, 30.60, "eastmoney", "2026-12-23 12:00:00", -1.00),
             "600177.SH": monitor.QuoteResult("600177.SH", 9.71, 9.50, 9.48, "eastmoney", "2026-12-23 12:00:00", 2.20),
             "601398.SH": monitor.QuoteResult("601398.SH", 8.85, 8.81, 8.79, "eastmoney", "2026-12-23 12:00:00", 0.45),
+            "600036.SH": monitor.QuoteResult("600036.SH", 48.00, 47.86, 47.80, "eastmoney", "2026-12-23 12:00:00", 0.30),
         }
         fetch = lambda stock, timeout: quotes_map[stock["code"]]
 
@@ -248,11 +257,19 @@ class TestCloudStockMonitor(unittest.TestCase):
             os.environ.pop("BARK_EXTRA_URLS", None)
             try:
                 base = Path(td)
+                db_init = monitor.StockMonitorDB(base / self.config["db_path"])
+                init_states = db_init.load_or_init_states(self.config["stocks"], "2026-12-23 09:00:00")
+                for code, st in init_states.items():
+                    st["current_tier"] = 1
+                    db_init.save_state(code, st, "2026-12-23 09:00:00")
+                db_init.close()
+
                 monitor.run_once(self.config, base, "12:00", dt.date(2026, 12, 23), dry_run=False, fetchers={"eastmoney": fetch, "sina": fetch})
                 self.assertEqual(len(sent_payloads), 2)
                 bodies = "\n".join(p["body"] for p in sent_payloads)
                 self.assertNotIn("601088.SH", bodies)
                 self.assertNotIn("601398.SH", bodies)
+                self.assertNotIn("600036.SH", bodies)
                 self.assertIn("600900.SH", bodies)
                 self.assertIn("-1.00%", bodies)
                 self.assertIn("600177.SH", bodies)
@@ -309,13 +326,14 @@ class TestCloudStockMonitor(unittest.TestCase):
             conn.commit()
             conn.close()
 
-            # Initialize via StockMonitorDB -> triggers migration; set 601088 Tier 2, 600900 Tier 3, 600177 & 601398 Tier 1
+            # Initialize via StockMonitorDB -> triggers migration; set 601088 Tier 2, 600900 Tier 3, others Tier 1
             db = monitor.StockMonitorDB(db_path)
             states = db.load_or_init_states(self.config["stocks"], "2026-12-23 09:00:00")
             states["601088.SH"]["current_tier"] = 2
             states["600900.SH"]["current_tier"] = 3
             states["600177.SH"]["current_tier"] = 1
             states["601398.SH"]["current_tier"] = 1
+            states["600036.SH"]["current_tier"] = 1
             for code, st in states.items():
                 db.save_state(code, st, "2026-12-23 09:00:00")
             db.close()
@@ -337,7 +355,10 @@ class TestCloudStockMonitor(unittest.TestCase):
 
                 f0930 = make_fetcher("09:30", {"600900.SH": (25.50, 26.00)})
                 f1000 = make_fetcher("10:00", {"601088.SH": (45.00, 46.00)})
-                f1200 = make_fetcher("12:00", {"601088.SH": (45.20, 46.00), "600177.SH": (9.52, 9.50), "601398.SH": (8.83, 8.81)})
+                f1200 = make_fetcher(
+                    "12:00",
+                    {"601088.SH": (45.20, 46.00), "600177.SH": (9.52, 9.50), "601398.SH": (8.83, 8.81), "600036.SH": (47.50, 47.40)},
+                )
                 monitor.run_once(self.config, base, "09:30", dt.date(2026, 12, 23), fetchers={"eastmoney": f0930, "sina": f0930})
                 monitor.run_once(self.config, base, "10:00", dt.date(2026, 12, 23), fetchers={"eastmoney": f1000, "sina": f1000})
                 monitor.run_once(self.config, base, "12:00", dt.date(2026, 12, 23), fetchers={"eastmoney": f1200, "sina": f1200})
@@ -358,9 +379,10 @@ class TestCloudStockMonitor(unittest.TestCase):
                 self.assertIn("12:00 45.20元(-1.74%)", midday_body)
                 self.assertNotIn("600177.SH", midday_body)
                 self.assertNotIn("601398.SH", midday_body)
+                self.assertNotIn("600036.SH", midday_body)
                 self.assertNotIn("档位", midday_body)
 
-                # Afternoon quotes (>= 12:30): 13:00 (T3), 14:30 (T2 + T3 + close check + 14:30 report)
+                # Afternoon quotes (>= 12:30): 13:00 (T3), 14:30 (T2 + T3 + 14:30 report)
                 f1300 = make_fetcher("13:00", {"600900.SH": (25.80, 26.00)})
                 f1430 = make_fetcher("14:30", {"601088.SH": (45.60, 46.00), "600900.SH": (25.90, 26.00)})
                 monitor.run_once(self.config, base, "13:00", dt.date(2026, 12, 23), fetchers={"eastmoney": f1300, "sina": f1300})
@@ -414,6 +436,8 @@ class TestCloudStockMonitor(unittest.TestCase):
             # 600900 Tier 3 -> drops into ideal buy zone [22, 24] at 15:30 (normally triggers immediate Bark!)
             states["600900.SH"]["current_tier"] = 3
             states["600177.SH"]["current_tier"] = 1
+            states["601398.SH"]["current_tier"] = 1
+            states["600036.SH"]["current_tier"] = 1
             for code, st in states.items():
                 db.save_state(code, st, "2026-12-23 09:00:00")
             db.close()
@@ -512,7 +536,7 @@ class TestCloudStockMonitor(unittest.TestCase):
         self.assertTrue(r1.new_state["alerts_active"]["L1"])
         self.assertFalse(r1.new_state["alerts_active"]["L2"])
 
-        # 6.21 <= pb_mos15 (6.21) & within [6.05, 6.40] -> Tier 3, L2+L3 triggered, immediate buy-zone push
+        # 6.21 <= pb_mos15 (6.21) & within [6.05, 6.40] -> Tier 3, L2+L3 triggered, immediate buy-zone + PB法 MOS15 pushes
         r2 = monitor.evaluate_price_update(
             self.icbc, r1.new_state, price=6.21, trade_date="2026-12-28", timestamp_bj="2026-12-28 10:00:00",
             is_close_check=False, config=self.config, change_pct=-3.12
@@ -521,11 +545,13 @@ class TestCloudStockMonitor(unittest.TestCase):
         self.assertTrue(r2.new_state["alerts_active"]["L2"])
         self.assertTrue(r2.new_state["alerts_active"]["L3"])
         self.assertFalse(r2.new_state["alerts_active"]["L4"])
-        self.assertEqual(len(r2.immediate_bark_messages), 1)
+        self.assertEqual(len(r2.immediate_bark_messages), 2)
         self.assertIn("处于理想买入区间 [6.05, 6.40]", r2.immediate_bark_messages[0])
         self.assertIn("低于合理价格均值", r2.immediate_bark_messages[0])
+        self.assertIn("触及15%安全边际", r2.immediate_bark_messages[1])
+        self.assertIn("PB法15%安全边际 6.21元", r2.immediate_bark_messages[1])
 
-        # 6.04 < buy_low (6.05) -> L4 triggered, immediate breach push
+        # 6.04 < buy_low (6.05) -> L4 triggered, immediate breach push (L3 already active so no duplicate MOS15)
         r3 = monitor.evaluate_price_update(
             self.icbc, r2.new_state, price=6.04, trade_date="2026-12-28", timestamp_bj="2026-12-28 10:30:00",
             is_close_check=False, config=self.config, change_pct=-5.77
@@ -548,6 +574,123 @@ class TestCloudStockMonitor(unittest.TestCase):
         )
         self.assertEqual(c2.new_state["current_tier"], 1)
         self.assertFalse(any(c2.new_state["alerts_active"].values()))
+
+    def test_cmb_and_all_five_stocks_mos15_push_dedupe_and_recovery(self) -> None:
+        import os
+        from unittest import mock
+
+        # 1) Verify CMB (600036.SH) exact config & default initial_tier=3 (43.80 < fair_mid 44.525)
+        self.assertEqual(self.cmb["code"], "600036.SH")
+        self.assertEqual(self.cmb["name"], "招商银行")
+        self.assertEqual(self.cmb["eastmoney_secid"], "1.600036")
+        self.assertEqual(self.cmb["sina_symbol"], "sh600036")
+        self.assertEqual(self.cmb["fair_low"], 42.18)
+        self.assertEqual(self.cmb["fair_high"], 46.87)
+        self.assertEqual(self.cmb["fair_mid"], 44.525)
+        self.assertEqual(self.cmb["buy_low"], 37.0)
+        self.assertEqual(self.cmb["buy_high"], 40.0)
+        self.assertEqual(self.cmb["pb_mos15"], 37.85)
+        self.assertEqual(self.cmb["initial_tier"], 3)
+
+        # 2) Verify ALL 5 stocks have exact 15% safety margin method & threshold and trigger/dedupe/recover cleanly
+        expected_mos15 = {
+            "601088.SH": ("PE法", 36.98),
+            "600900.SH": ("PE法", 23.58),
+            "600177.SH": ("PE法", 7.11),
+            "601398.SH": ("PB法", 6.21),
+            "600036.SH": ("PB法", 37.85),
+        }
+        self.assertEqual(set(self.stocks_by_code.keys()), set(expected_mos15.keys()))
+
+        for code, (method_label, mos_price) in expected_mos15.items():
+            stock = self.stocks_by_code[code]
+            self.assertEqual(monitor.get_mos15_info(stock), (method_label, mos_price))
+
+            # Step A: enter buy zone above mos_price -> ONLY buy-zone push (no MOS15 yet)
+            st = monitor._default_state_for_stock(stock)
+            above_mos = round((mos_price + float(stock["buy_high"])) / 2.0, 2)
+            self.assertGreater(above_mos, mos_price)
+            r_zone = monitor.evaluate_price_update(
+                stock, st, price=above_mos, trade_date="2026-12-25", timestamp_bj="2026-12-25 10:00:00",
+                is_close_check=False, config=self.config, change_pct=-1.20
+            )
+            self.assertEqual(len(r_zone.immediate_bark_messages), 1)
+            self.assertIn("处于理想买入区间", r_zone.immediate_bark_messages[0])
+            self.assertFalse(r_zone.new_state["alerts_active"]["L3"])
+
+            # Step B: touch exact mos_price (<= mos15) -> triggers ONLY MOS15 push (buy zone already in_zone)
+            r_mos = monitor.evaluate_price_update(
+                stock, r_zone.new_state, price=mos_price, trade_date="2026-12-25", timestamp_bj="2026-12-25 10:30:00",
+                is_close_check=False, config=self.config, change_pct=-2.50
+            )
+            self.assertTrue(r_mos.new_state["alerts_active"]["L3"])
+            self.assertEqual(len(r_mos.immediate_bark_messages), 1)
+            msg = r_mos.immediate_bark_messages[0]
+            self.assertIn("【触及15%安全边际】", msg)
+            self.assertIn(f"小于等于{method_label}15%安全边际 {mos_price:.2f}元", msg)
+            self.assertIn("-2.50%", msg)
+            self.assertIn("低于合理价格均值", msg)
+
+            # Step C: repeat price <= mos_price -> deduplicated (0 messages)
+            r_dup = monitor.evaluate_price_update(
+                stock, r_mos.new_state, price=round(mos_price - 0.02, 2), trade_date="2026-12-25", timestamp_bj="2026-12-25 11:30:00",
+                is_close_check=False, config=self.config, change_pct=-2.80
+            )
+            self.assertEqual(r_dup.immediate_bark_messages, [])
+
+            # Step D: 2 consecutive closes strictly above mos_price * 1.02 -> L3 recovers, next hit re-pushes
+            recover_price = round(mos_price * 1.025, 2)
+            c1 = monitor.evaluate_price_update(
+                stock, r_dup.new_state, price=recover_price, trade_date="2026-12-28", timestamp_bj="2026-12-28 15:30:00",
+                is_close_check=True, config=self.config, change_pct=1.00
+            )
+            self.assertTrue(c1.new_state["alerts_active"]["L3"])
+            c2 = monitor.evaluate_price_update(
+                stock, c1.new_state, price=recover_price, trade_date="2026-12-29", timestamp_bj="2026-12-29 15:30:00",
+                is_close_check=True, config=self.config, change_pct=0.50
+            )
+            self.assertFalse(c2.new_state["alerts_active"]["L3"])
+
+            r_again = monitor.evaluate_price_update(
+                stock, c2.new_state, price=round(mos_price - 0.01, 2), trade_date="2026-12-30", timestamp_bj="2026-12-30 10:30:00",
+                is_close_check=False, config=self.config, change_pct=-3.00
+            )
+            self.assertTrue(any("【触及15%安全边际】" in m for m in r_again.immediate_bark_messages))
+
+        # 3) End-to-end run_once Bark delivery check for CMB at 09:30 (Tier 3 default)
+        class _Resp:
+            status = 200
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        sent_payloads: list[dict] = []
+
+        def fake_urlopen(req, timeout=8):
+            sent_payloads.append(json.loads(req.data.decode("utf-8")))
+            return _Resp()
+
+        with tempfile.TemporaryDirectory() as td, mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            old_env = {k: os.environ.get(k) for k in ("BARK_ENABLED", "BARK_KEY", "BARK_URL_2", "BARK_EXTRA_URLS")}
+            os.environ["BARK_ENABLED"] = "true"
+            os.environ["BARK_KEY"] = "FAKE_KEY_CMB"
+            os.environ.pop("BARK_URL_2", None)
+            os.environ.pop("BARK_EXTRA_URLS", None)
+            try:
+                base = Path(td)
+                f0930 = lambda stock, timeout: monitor.QuoteResult(
+                    stock["code"], 37.80, 39.00, 37.70, "eastmoney", "2026-12-25 09:30:00", -3.08
+                )
+                monitor.run_once(self.config, base, "09:30", dt.date(2026, 12, 25), fetchers={"eastmoney": f0930, "sina": f0930})
+                self.assertEqual(len(sent_payloads), 2)
+                self.assertIn("处于理想买入区间 [37.00, 40.00]", sent_payloads[0]["body"])
+                self.assertIn("【触及15%安全边际】招商银行(600036.SH)", sent_payloads[1]["body"])
+                self.assertIn("PB法15%安全边际 37.85元", sent_payloads[1]["body"])
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
 
 
 if __name__ == "__main__":
