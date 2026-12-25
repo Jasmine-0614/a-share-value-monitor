@@ -90,6 +90,12 @@
       "event_name": "workflow_dispatch",
       "schedule_expr": null,
       "run_id": "51709852461"
+    },
+    "2026-12-25|11:30": {
+      "completed_at_bj": "2026-12-25 11:31:09",
+      "event_name": "workflow_dispatch",
+      "schedule_expr": null,
+      "run_id": "51717478663"
     }
   },
   "recent_audit": [
@@ -462,6 +468,18 @@
       "schedule_expr": null,
       "run_id": "51709852461",
       "delay_seconds": 68.8
+    },
+    {
+      "timestamp_bj": "2026-12-25 11:31:09",
+      "trade_date": "2026-12-25",
+      "slot": "11:30",
+      "status": "completed",
+      "reason": "ok",
+      "detail": "监控完成：date=2026-12-25 slot=11:30，事件数=1。",
+      "event_name": "workflow_dispatch",
+      "schedule_expr": null,
+      "run_id": "51717478663",
+      "delay_seconds": 69.5
     }
   ]
 }
