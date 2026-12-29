@@ -768,6 +768,18 @@
       "schedule_expr": null,
       "run_id": "52248454639",
       "delay_seconds": 70.0
+    },
+    {
+      "timestamp_bj": "2026-12-29 09:48:34",
+      "trade_date": "2026-12-29",
+      "slot": "09:30",
+      "status": "skipped_stale_trigger",
+      "reason": "stale_trigger",
+      "detail": "时点 09:30 触发已迟到 1115s（上限 600s，实际北京时间 2026-12-29 09:48:34），跳过执行以防迟到数据冒充准点快照。",
+      "event_name": "workflow_dispatch",
+      "schedule_expr": null,
+      "run_id": "52425707157",
+      "delay_seconds": 1114.9
     }
   ]
 }
