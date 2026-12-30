@@ -1,12 +1,13 @@
 /**
  * Cloudflare Workers Cron dispatcher for A-Share Value Monitor.
  *
- * Single Cron Trigger (UTC Mon-Fri):
- *   0,30 1-7 * * 1-5
+ * Single Cron Trigger (UTC Mon-Fri, pre-dispatched 1 min ahead of :00/:30 global spikes):
+ *   29,59 1-7 * * 1-5
  *
  * Maps the 10 exact Asia/Shanghai (UTC+8, no DST) slots 1-to-1 and calls GitHub's
  * workflow_dispatch REST API with enforce_window="true" so GitHub Actions still
- * enforces on-time window, trading calendar, and per-slot deduplication guards.
+ * enforces on-time window (aligning early arrivals to scheduled_bj + 2s), trading
+ * calendar, and per-slot deduplication guards.
  *
  * Required Cloudflare Worker Secret (encrypted):
  *   GITHUB_TOKEN - Fine-Grained PAT scoped ONLY to this repo with Actions: Read and write
@@ -20,16 +21,16 @@
  */
 
 export const UTC_TO_BJ_SLOT = Object.freeze({
-  "01:30": "09:30",
-  "02:00": "10:00",
-  "02:30": "10:30",
-  "03:30": "11:30",
-  "04:00": "12:00",
-  "04:30": "12:30",
-  "05:00": "13:00",
-  "06:00": "14:00",
-  "06:30": "14:30",
-  "07:30": "15:30",
+  "01:29": "09:30",
+  "01:59": "10:00",
+  "02:29": "10:30",
+  "03:29": "11:30",
+  "03:59": "12:00",
+  "04:29": "12:30",
+  "04:59": "13:00",
+  "05:59": "14:00",
+  "06:29": "14:30",
+  "07:29": "15:30",
 });
 
 const DEFAULT_OWNER = "Jasmine-0614";

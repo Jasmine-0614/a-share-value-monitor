@@ -52,7 +52,7 @@ concurrency:
 jobs:
   monitor:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -80,6 +80,9 @@ jobs:
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
           FORCE_RERUN: ${{ github.event_name == 'workflow_dispatch' && inputs.force_rerun }}
           ENFORCE_WINDOW: ${{ github.event_name == 'workflow_dispatch' && inputs.enforce_window }}
+          INTRADAY_MAX_DELAY_SECONDS: ${{ vars.INTRADAY_MAX_DELAY_SECONDS || '' }}
+          STATIONARY_MAX_DELAY_SECONDS: ${{ vars.STATIONARY_MAX_DELAY_SECONDS || '' }}
+          CLOSE_MAX_DELAY_SECONDS: ${{ vars.CLOSE_MAX_DELAY_SECONDS || '' }}
           BARK_ENABLED: ${{ vars.BARK_ENABLED || 'false' }}
           BARK_SERVER_URL: ${{ vars.BARK_SERVER_URL || 'https://api.day.app' }}
           BARK_KEY: ${{ secrets.BARK_KEY }}

@@ -37,10 +37,12 @@
     "timeout_seconds": 8
   },
   "data_sources": {
-    "primary": "eastmoney",
-    "backup": "sina",
-    "timeout_seconds": 8,
+    "primary": "sina",
+    "backup": "tencent",
+    "fallback_sources": ["tencent", "eastmoney"],
+    "timeout_seconds": 10,
     "retries_per_source": 1,
+    "retry_backoff_seconds": 1.5,
     "consecutive_failure_alert_threshold": 3
   },
   "sse_holidays": {

@@ -6,18 +6,18 @@ import worker, {
   handleScheduled,
 } from "./worker.js";
 
-test("all 10 UTC ticks map 1-to-1 to exact Beijing slots on weekdays", () => {
+test("all 10 UTC pre-dispatch ticks map 1-to-1 to exact Beijing slots on weekdays", () => {
   const expected = {
-    "01:30": "09:30",
-    "02:00": "10:00",
-    "02:30": "10:30",
-    "03:30": "11:30",
-    "04:00": "12:00",
-    "04:30": "12:30",
-    "05:00": "13:00",
-    "06:00": "14:00",
-    "06:30": "14:30",
-    "07:30": "15:30",
+    "01:29": "09:30",
+    "01:59": "10:00",
+    "02:29": "10:30",
+    "03:29": "11:30",
+    "03:59": "12:00",
+    "04:29": "12:30",
+    "04:59": "13:00",
+    "05:59": "14:00",
+    "06:29": "14:30",
+    "07:29": "15:30",
   };
   assert.deepEqual(UTC_TO_BJ_SLOT, expected);
 
@@ -28,20 +28,23 @@ test("all 10 UTC ticks map 1-to-1 to exact Beijing slots on weekdays", () => {
     assert.equal(res.shouldDispatch, true);
     assert.equal(res.slot, bjSlot);
     assert.equal(res.bjIsoDate, "2026-12-23");
-    assert.equal(res.bjHm, bjSlot);
+    const [sh, sm] = bjSlot.split(":").map(Number);
+    const totalMin = sh * 60 + sm - 1;
+    const expectedBjHm = `${String(Math.floor(totalMin / 60)).padStart(2, "0")}:${String(totalMin % 60).padStart(2, "0")}`;
+    assert.equal(res.bjHm, expectedBjHm);
   }
 });
 
-test("unmapped ticks (09:00, 11:00, 13:30, 15:00 CST) and weekends skip without calling fetch", async () => {
+test("unmapped ticks (11:00, 13:30, 15:00, 16:00 CST) and weekends skip without calling fetch", async () => {
   let fetchCalled = 0;
   const mockFetch = async () => {
     fetchCalled += 1;
     return new Response(null, { status: 204 });
   };
 
-  for (const utcHm of ["01:00", "03:00", "05:30", "07:00", "08:00"]) {
+  for (const utcHm of ["01:00", "02:59", "05:29", "06:59", "07:59"]) {
     const res = await handleScheduled(
-      { scheduledTime: Date.parse(`2026-12-23T${utcHm}:00Z`), cron: "0,30 1-7 * * 1-5" },
+      { scheduledTime: Date.parse(`2026-12-23T${utcHm}:00Z`), cron: "29,59 1-7 * * 1-5" },
       { GITHUB_TOKEN: "ghp_dummy_test_token" },
       { fetchFn: mockFetch, sleepFn: async () => {} }
     );
@@ -49,9 +52,9 @@ test("unmapped ticks (09:00, 11:00, 13:30, 15:00 CST) and weekends skip without 
     assert.equal(res.reason, "unmapped_tick");
   }
 
-  // Saturday 2026-12-26 01:30 UTC (09:30 CST)
+  // Saturday 2026-12-26 01:29 UTC (09:29 CST -> 09:30 slot)
   const weekendRes = await handleScheduled(
-    { scheduledTime: Date.parse("2026-12-26T01:30:00Z"), cron: "0,30 1-7 * * 1-5" },
+    { scheduledTime: Date.parse("2026-12-26T01:29:00Z"), cron: "29,59 1-7 * * 1-5" },
     { GITHUB_TOKEN: "ghp_dummy_test_token" },
     { fetchFn: mockFetch, sleepFn: async () => {} }
   );
@@ -68,7 +71,7 @@ test("dispatches GitHub workflow_dispatch with string inputs and enforce_window=
   };
 
   const res = await handleScheduled(
-    { scheduledTime: Date.parse("2026-12-23T07:30:00Z"), cron: "0,30 1-7 * * 1-5" },
+    { scheduledTime: Date.parse("2026-12-23T07:29:00Z"), cron: "29,59 1-7 * * 1-5" },
     { GITHUB_TOKEN: "ghp_fake_token_123456" },
     { fetchFn: mockFetch, sleepFn: async () => {} }
   );
@@ -115,7 +118,7 @@ test("retries transient 502 error and succeeds on second attempt", async () => {
   };
 
   const res = await handleScheduled(
-    { scheduledTime: Date.parse("2026-12-23T04:00:00Z"), cron: "0,30 1-7 * * 1-5" },
+    { scheduledTime: Date.parse("2026-12-23T03:59:00Z"), cron: "29,59 1-7 * * 1-5" },
     { GITHUB_TOKEN: "ghp_fake_token_123456" },
     { fetchFn: mockFetch, sleepFn: async (ms) => delays.push(ms) }
   );
@@ -136,7 +139,7 @@ test("does not retry 401/403/422 errors and never leaks token in error message",
   await assert.rejects(
     async () => {
       await handleScheduled(
-        { scheduledTime: Date.parse("2026-12-23T01:30:00Z"), cron: "0,30 1-7 * * 1-5" },
+        { scheduledTime: Date.parse("2026-12-23T01:29:00Z"), cron: "29,59 1-7 * * 1-5" },
         { GITHUB_TOKEN: secretToken },
         { fetchFn: mockFetch, sleepFn: async () => {} }
       );
@@ -154,7 +157,7 @@ test("throws clear error when GITHUB_TOKEN secret is missing", async () => {
   await assert.rejects(
     async () => {
       await handleScheduled(
-        { scheduledTime: Date.parse("2026-12-23T01:30:00Z"), cron: "0,30 1-7 * * 1-5" },
+        { scheduledTime: Date.parse("2026-12-23T01:29:00Z"), cron: "29,59 1-7 * * 1-5" },
         {},
         { fetchFn: async () => { throw new Error("should not call fetch"); }, sleepFn: async () => {} }
       );

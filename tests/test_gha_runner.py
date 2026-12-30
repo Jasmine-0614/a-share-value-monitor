@@ -161,13 +161,13 @@ class TestGhaRunnerAndWorkflow(unittest.TestCase):
     # 2. Staleness, early skew, unrecognized trigger, non-trading days
     # ------------------------------------------------------------------
     def test_intraday_and_stationary_staleness_boundaries(self) -> None:
-        # Intraday 14:30 CST (06:30 UTC): 9m59s delay -> run; 10m01s delay -> stale_trigger
+        # Intraday 14:30 CST (06:30 UTC): 19m59s delay -> run; 20m01s delay -> stale_trigger
         ok_intraday = gha_runner.resolve_trigger(
             event_name="schedule",
             schedule_expr="30 6 * * 1-5",
             manual_slot=None,
             manual_date=None,
-            now_utc=dt.datetime(2026, 12, 22, 6, 39, 59, tzinfo=ZoneInfo("UTC")),
+            now_utc=dt.datetime(2026, 12, 22, 6, 49, 59, tzinfo=ZoneInfo("UTC")),
             config=self.config,
         )
         self.assertEqual(ok_intraday.action, "run")
@@ -178,19 +178,19 @@ class TestGhaRunnerAndWorkflow(unittest.TestCase):
             schedule_expr="30 6 * * 1-5",
             manual_slot=None,
             manual_date=None,
-            now_utc=dt.datetime(2026, 12, 22, 6, 40, 1, tzinfo=ZoneInfo("UTC")),
+            now_utc=dt.datetime(2026, 12, 22, 6, 50, 1, tzinfo=ZoneInfo("UTC")),
             config=self.config,
         )
         self.assertEqual(late_intraday.action, "skip")
         self.assertEqual(late_intraday.reason, "stale_trigger")
 
-        # Stationary lunch-break 12:30 CST (04:30 UTC): 19m59s -> run; 20m01s -> stale_trigger
+        # Stationary lunch-break 12:30 CST (04:30 UTC): 24m59s -> run; 25m01s -> stale_trigger
         ok_midday = gha_runner.resolve_trigger(
             event_name="schedule",
             schedule_expr="30 4 * * 1-5",
             manual_slot=None,
             manual_date=None,
-            now_utc=dt.datetime(2026, 12, 22, 4, 49, 59, tzinfo=ZoneInfo("UTC")),
+            now_utc=dt.datetime(2026, 12, 22, 4, 54, 59, tzinfo=ZoneInfo("UTC")),
             config=self.config,
         )
         self.assertEqual(ok_midday.action, "run")
@@ -201,19 +201,19 @@ class TestGhaRunnerAndWorkflow(unittest.TestCase):
             schedule_expr="30 4 * * 1-5",
             manual_slot=None,
             manual_date=None,
-            now_utc=dt.datetime(2026, 12, 22, 4, 50, 1, tzinfo=ZoneInfo("UTC")),
+            now_utc=dt.datetime(2026, 12, 22, 4, 55, 1, tzinfo=ZoneInfo("UTC")),
             config=self.config,
         )
         self.assertEqual(late_midday.action, "skip")
         self.assertEqual(late_midday.reason, "stale_trigger")
 
-        # Stationary post-close 15:30 CST (07:30 UTC): 19m59s -> run; 20m01s -> stale_trigger
+        # Post-close 15:30 CST (07:30 UTC): 59m59s -> run; 60m01s -> stale_trigger
         ok_close = gha_runner.resolve_trigger(
             event_name="schedule",
             schedule_expr="30 7 * * 1-5",
             manual_slot=None,
             manual_date=None,
-            now_utc=dt.datetime(2026, 12, 22, 7, 49, 59, tzinfo=ZoneInfo("UTC")),
+            now_utc=dt.datetime(2026, 12, 22, 8, 29, 59, tzinfo=ZoneInfo("UTC")),
             config=self.config,
         )
         self.assertEqual(ok_close.action, "run")
@@ -224,7 +224,7 @@ class TestGhaRunnerAndWorkflow(unittest.TestCase):
             schedule_expr="30 7 * * 1-5",
             manual_slot=None,
             manual_date=None,
-            now_utc=dt.datetime(2026, 12, 22, 7, 50, 1, tzinfo=ZoneInfo("UTC")),
+            now_utc=dt.datetime(2026, 12, 22, 8, 30, 1, tzinfo=ZoneInfo("UTC")),
             config=self.config,
         )
         self.assertEqual(late_close.action, "skip")
@@ -261,14 +261,14 @@ class TestGhaRunnerAndWorkflow(unittest.TestCase):
             fetch_calls.append(stock["code"])
             return monitor.QuoteResult(stock["code"], 40.0, 41.0, 39.5, "eastmoney", "2026-12-22 10:15:00")
 
-        # 1) Late 10:00 trigger arriving at 10:15 CST (02:15 UTC)
+        # 1) Late 10:00 trigger arriving at 10:25 CST (02:25 UTC -> 1500s > 1200s)
         res_stale = gha_runner.execute_run(
             base_dir=self.tmp_dir,
             event_name="schedule",
             schedule_expr="0 2 * * 1-5",
-            now_utc=dt.datetime(2026, 12, 22, 2, 15, 0, tzinfo=ZoneInfo("UTC")),
+            now_utc=dt.datetime(2026, 12, 22, 2, 25, 0, tzinfo=ZoneInfo("UTC")),
             run_id="run-stale-1",
-            fetchers={"eastmoney": fake_fetch, "sina": fake_fetch},
+            fetchers={"sina": fake_fetch, "tencent": fake_fetch, "eastmoney": fake_fetch},
         )
         self.assertEqual(res_stale["exit_code"], 0)
         self.assertEqual(res_stale["status"], "skipped_stale_trigger")
@@ -637,17 +637,18 @@ class TestGhaRunnerAndWorkflow(unittest.TestCase):
             raise TimeoutError(f"timeout leaking {fake_secret}")
 
         def backup_ok(stock, timeout):
-            return monitor.QuoteResult(stock["code"], 47.0, 47.0, 46.5, "sina", "2026-12-22 12:00:05")
+            return monitor.QuoteResult(stock["code"], 47.0, 47.0, 46.5, "tencent", "2026-12-22 12:00:05")
 
-        res_failover = gha_runner.execute_run(
-            base_dir=self.tmp_dir,
-            event_name="schedule",
-            schedule_expr="0 4 * * 1-5",  # 12:00 CST
-            now_utc=dt.datetime(2026, 12, 22, 4, 1, 0, tzinfo=ZoneInfo("UTC")),
-            run_id="run-failover",
-            fetchers={"eastmoney": primary_timeout, "sina": backup_ok},
-            calendar_checker=self._offline_calendar,
-        )
+        with mock.patch("time.sleep"):
+            res_failover = gha_runner.execute_run(
+                base_dir=self.tmp_dir,
+                event_name="schedule",
+                schedule_expr="0 4 * * 1-5",  # 12:00 CST
+                now_utc=dt.datetime(2026, 12, 22, 4, 1, 0, tzinfo=ZoneInfo("UTC")),
+                run_id="run-failover",
+                fetchers={"sina": primary_timeout, "tencent": backup_ok, "eastmoney": primary_timeout},
+                calendar_checker=self._offline_calendar,
+            )
         self.assertEqual(res_failover["exit_code"], 0)
         self.assertEqual(res_failover["status"], "completed")
         n_due_1200 = sum(
@@ -666,19 +667,20 @@ class TestGhaRunnerAndWorkflow(unittest.TestCase):
             self.assertNotIn(fake_secret, p["body"])
             self.assertIn("***REDACTED***", p["body"])
 
-        # B) Dual-source failure on next trading day -> returns exit_code 1, persists source_health, does NOT lock slot
+        # B) All-source failure on next trading day -> returns exit_code 1, persists source_health, does NOT lock slot
         def both_fail(stock, timeout):
             raise ConnectionError(f"conn refused {fake_secret}")
 
-        res_dual = gha_runner.execute_run(
-            base_dir=self.tmp_dir,
-            event_name="schedule",
-            schedule_expr="0 4 * * 1-5",  # 2026-12-23 12:00 CST
-            now_utc=dt.datetime(2026, 12, 23, 4, 1, 0, tzinfo=ZoneInfo("UTC")),
-            run_id="run-dual-fail",
-            fetchers={"eastmoney": both_fail, "sina": both_fail},
-            calendar_checker=self._offline_calendar,
-        )
+        with mock.patch("time.sleep"):
+            res_dual = gha_runner.execute_run(
+                base_dir=self.tmp_dir,
+                event_name="schedule",
+                schedule_expr="0 4 * * 1-5",  # 2026-12-23 12:00 CST
+                now_utc=dt.datetime(2026, 12, 23, 4, 1, 0, tzinfo=ZoneInfo("UTC")),
+                run_id="run-dual-fail",
+                fetchers={"sina": both_fail, "tencent": both_fail, "eastmoney": both_fail},
+                calendar_checker=self._offline_calendar,
+            )
         self.assertEqual(res_dual["exit_code"], 1)
         self.assertEqual(res_dual["status"], "failed_dual_source")
         self.assertEqual(res_dual["dual_source_failures"], n_due_1200)
@@ -693,8 +695,9 @@ class TestGhaRunnerAndWorkflow(unittest.TestCase):
         health_rows = dict(conn.execute("SELECT source_name, consecutive_failures FROM source_health").fetchall())
         event_msgs = [r[0] for r in conn.execute("SELECT message FROM events").fetchall()]
         conn.close()
-        self.assertGreaterEqual(health_rows["eastmoney"], 3)
         self.assertGreaterEqual(health_rows["sina"], 3)
+        self.assertGreaterEqual(health_rows["tencent"], 3)
+        self.assertGreaterEqual(health_rows["eastmoney"], 3)
         for m in event_msgs:
             self.assertNotIn(fake_secret, m)
 
@@ -708,15 +711,16 @@ class TestGhaRunnerAndWorkflow(unittest.TestCase):
         fake_secret_2 = "SECOND_SECRET_BARK_URL_KEY_654321"
         os.environ["BARK_URL_2"] = f"https://bark2.example.com/{fake_secret_2}"
         bark_should_fail["flag"] = True
-        res_bark_err = gha_runner.execute_run(
-            base_dir=self.tmp_dir,
-            event_name="schedule",
-            schedule_expr="30 6 * * 1-5",  # 2026-12-23 14:30 CST
-            now_utc=dt.datetime(2026, 12, 23, 6, 31, 0, tzinfo=ZoneInfo("UTC")),
-            run_id="run-bark-err",
-            fetchers={"eastmoney": backup_ok, "sina": backup_ok},
-            calendar_checker=self._offline_calendar,
-        )
+        with mock.patch("time.sleep"):
+            res_bark_err = gha_runner.execute_run(
+                base_dir=self.tmp_dir,
+                event_name="schedule",
+                schedule_expr="30 6 * * 1-5",  # 2026-12-23 14:30 CST
+                now_utc=dt.datetime(2026, 12, 23, 6, 31, 0, tzinfo=ZoneInfo("UTC")),
+                run_id="run-bark-err",
+                fetchers={"sina": backup_ok, "tencent": backup_ok, "eastmoney": backup_ok},
+                calendar_checker=self._offline_calendar,
+            )
         self.assertEqual(res_bark_err["exit_code"], 0)
         self.assertEqual(res_bark_err["status"], "completed_with_bark_warning")
         # 2 Bark pushes failed with HTTP 500: eastmoney recovery notice + 14:30 afternoon report
@@ -835,13 +839,26 @@ class TestGhaRunnerAndWorkflow(unittest.TestCase):
         self.assertEqual(ok_ext.slot_hm, "09:30")
         self.assertEqual(ok_ext.delay_seconds, 15.0)
 
-        # 2) Late external dispatch (09:40:05 CST -> 605s > 600s) -> stale_trigger
+        # 1b) Runner queue spike (09:48:34 CST -> 1114s <= 1200s) is now absorbed cleanly
+        spike_ext = gha_runner.resolve_trigger(
+            event_name="workflow_dispatch",
+            schedule_expr=None,
+            manual_slot="09:30",
+            manual_date="",
+            now_utc=dt.datetime(2026, 12, 22, 1, 48, 34, tzinfo=ZoneInfo("UTC")),
+            config=self.config,
+            enforce_window=True,
+        )
+        self.assertEqual(spike_ext.action, "run")
+        self.assertEqual(spike_ext.delay_seconds, 1114.0)
+
+        # 2) Late external dispatch (09:50:05 CST -> 1205s > 1200s) -> stale_trigger
         late_ext = gha_runner.resolve_trigger(
             event_name="workflow_dispatch",
             schedule_expr=None,
             manual_slot="09:30",
             manual_date="",
-            now_utc=dt.datetime(2026, 12, 22, 1, 40, 5, tzinfo=ZoneInfo("UTC")),
+            now_utc=dt.datetime(2026, 12, 22, 1, 50, 5, tzinfo=ZoneInfo("UTC")),
             config=self.config,
             enforce_window=True,
         )
@@ -860,6 +877,31 @@ class TestGhaRunnerAndWorkflow(unittest.TestCase):
         )
         self.assertEqual(early_ext.action, "skip")
         self.assertEqual(early_ext.reason, "early_trigger")
+
+        # 3b) Pre-dispatched early arrival (09:29:20 CST -> -40s) aligns cleanly via sleep_fn(42.0) before fetching
+        aligned_sleeps: list[float] = []
+        early_fetches: list[str] = []
+
+        def fake_early_fetch(stock, timeout):
+            early_fetches.append(stock["code"])
+            return monitor.QuoteResult(stock["code"], 45.0, 44.75, 44.68, "sina", "2026-12-22 09:30:02", 0.56)
+
+        res_aligned = gha_runner.execute_run(
+            base_dir=self.tmp_dir,
+            event_name="workflow_dispatch",
+            manual_slot="09:30",
+            dry_run=False,
+            enforce_window=True,
+            run_id="run-cf-early-align",
+            now_utc=dt.datetime(2026, 12, 22, 1, 29, 20, tzinfo=ZoneInfo("UTC")),
+            fetchers={"sina": fake_early_fetch, "tencent": fake_early_fetch, "eastmoney": fake_early_fetch},
+            calendar_checker=self._offline_calendar,
+            sleep_fn=aligned_sleeps.append,
+        )
+        self.assertEqual(res_aligned["exit_code"], 0)
+        self.assertEqual(res_aligned["status"], "completed")
+        self.assertEqual(aligned_sleeps, [42.0])
+        self.assertGreater(len(early_fetches), 0)
 
         # 4) Manual UI dispatch (enforce_window=False) at 16:00 CST still runs freely
         manual_late = gha_runner.resolve_trigger(
@@ -939,10 +981,11 @@ class TestGhaRunnerAndWorkflow(unittest.TestCase):
         pairs = dict(re.findall(r'"(\d{2}:\d{2})":\s*"(\d{2}:\d{2})"', worker_text))
         self.assertEqual(len(pairs), 10)
         self.assertEqual(set(pairs.values()), set(self.config["candidate_slots"]))
-        expected_utc_map = {
-            f"{int(expr.split()[1]):02d}:{int(expr.split()[0]):02d}": slot
-            for expr, slot in gha_runner.SCHEDULE_TO_SLOT.items()
-        }
+        # Each UTC pre-dispatch tick must be exactly 1 minute before its canonical UTC slot
+        expected_utc_map = {}
+        for expr, slot in gha_runner.SCHEDULE_TO_SLOT.items():
+            utc_min = int(expr.split()[1]) * 60 + int(expr.split()[0]) - 1
+            expected_utc_map[f"{utc_min // 60:02d}:{utc_min % 60:02d}"] = slot
         self.assertEqual(pairs, expected_utc_map)
 
 
