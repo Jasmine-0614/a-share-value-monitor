@@ -190,7 +190,7 @@ class TestCloudStockMonitor(unittest.TestCase):
 
                 dsm = monitor.DataSourceManager(
                     db=db, fetchers={"eastmoney": flaky_primary, "sina": ok_backup},
-                    retries_per_source=1, fail_threshold=3
+                    retries_per_source=1, retry_backoff_seconds=0.0, fail_threshold=3
                 )
                 q, notices = dsm.fetch_with_failover(self.shenhua, "2026-12-22 12:00:00")
                 self.assertIsNotNone(q)
@@ -203,7 +203,7 @@ class TestCloudStockMonitor(unittest.TestCase):
 
                 dsm2 = monitor.DataSourceManager(
                     db=db, fetchers={"eastmoney": always_fail, "sina": ok_backup},
-                    retries_per_source=1, fail_threshold=3
+                    retries_per_source=1, retry_backoff_seconds=0.0, fail_threshold=3
                 )
                 for i in range(3):
                     q2, n2 = dsm2.fetch_with_failover(self.shenhua, f"2026-12-22 12:0{i}:00")
@@ -211,6 +211,86 @@ class TestCloudStockMonitor(unittest.TestCase):
                     self.assertTrue(any("通道切换" in x for x in n2))
                     if i == 2:
                         self.assertTrue(any("连续失败 3 次" in x for x in n2))
+            finally:
+                db.close()
+
+    def test_tencent_parser_and_three_source_failover_with_backoff(self) -> None:
+        from unittest import mock
+
+        sample_qt = (
+            'v_sh600036="1~招商银行~600036~45.29~44.75~44.85~1005371~564883~440488~'
+            '45.28~37~45.27~59~45.26~91~45.25~216~45.24~34~45.29~1581~45.30~3449~'
+            '45.31~305~45.32~787~45.33~2962~~20261230161457~0.54~1.21~45.33~44.68~'
+            '45.29/1005371/4537907851";'
+        ).encode("gbk")
+
+        class _QtResp:
+            def read(self): return sample_qt
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        with mock.patch("urllib.request.urlopen", return_value=_QtResp()):
+            q = monitor.fetch_quote_tencent(self.cmb, timeout=10)
+        self.assertEqual(q.code, "600036.SH")
+        self.assertEqual(q.source, "tencent")
+        self.assertAlmostEqual(q.price, 45.29, places=2)
+        self.assertAlmostEqual(q.prev_close, 44.75, places=2)
+        self.assertAlmostEqual(q.intraday_low, 44.68, places=2)
+        self.assertAlmostEqual(q.change_pct, 1.21, places=2)
+        self.assertEqual(q.quote_time, "2026-12-30 16:14:57")
+
+        # 3-source failover chain (sina -> tencent -> eastmoney) + retry backoff verification
+        with tempfile.TemporaryDirectory() as td:
+            db = monitor.StockMonitorDB(Path(td) / "test3.db")
+            try:
+                sleeps: list[float] = []
+
+                def fail_src(name):
+                    def _f(stock, timeout):
+                        raise monitor.QuoteSourceError(f"{name} down")
+                    return _f
+
+                def ok_em(stock, timeout):
+                    return monitor.QuoteResult(
+                        stock["code"], 45.29, 44.75, 44.68, "eastmoney", "2026-12-30 14:00:00", 1.21
+                    )
+
+                dsm = monitor.DataSourceManager(
+                    db=db,
+                    fetchers={"sina": fail_src("sina"), "tencent": fail_src("tencent"), "eastmoney": ok_em},
+                    primary="sina",
+                    backup="tencent",
+                    fallback_sources=["tencent", "eastmoney"],
+                    retries_per_source=1,
+                    retry_backoff_seconds=1.5,
+                    sleep_fn=sleeps.append,
+                )
+                q3, notices3 = dsm.fetch_with_failover(self.cmb, "2026-12-30 14:00:00")
+                self.assertIsNotNone(q3)
+                self.assertEqual(q3.source, "eastmoney")
+                self.assertEqual(sleeps, [1.5, 1.5])
+                self.assertTrue(any("【通道切换】" in n and "eastmoney" in n for n in notices3))
+
+                # All 3 sources fail -> 【全源均失败】
+                sleeps.clear()
+                dsm_all_fail = monitor.DataSourceManager(
+                    db=db,
+                    fetchers={
+                        "sina": fail_src("sina"),
+                        "tencent": fail_src("tencent"),
+                        "eastmoney": fail_src("eastmoney"),
+                    },
+                    primary="sina",
+                    backup="tencent",
+                    fallback_sources=["tencent", "eastmoney"],
+                    retries_per_source=1,
+                    retry_backoff_seconds=1.5,
+                    sleep_fn=sleeps.append,
+                )
+                q_none, notices_none = dsm_all_fail.fetch_with_failover(self.cmb, "2026-12-30 14:01:00")
+                self.assertIsNone(q_none)
+                self.assertEqual(sleeps, [1.5, 1.5, 1.5])
+                self.assertTrue(any("【全源均失败】" in n for n in notices_none))
             finally:
                 db.close()
 
@@ -486,10 +566,11 @@ class TestCloudStockMonitor(unittest.TestCase):
                     p, pc, pct = prices[stock["code"]]
                     return monitor.QuoteResult(stock["code"], p, pc, p - 0.1, "sina", "2026-12-23 15:00:00", pct)
 
-                monitor.run_once(
-                    self.config, base, "15:30", dt.date(2026, 12, 23),
-                    fetchers={"eastmoney": primary_fail, "sina": backup_1530},
-                )
+                with mock.patch("time.sleep"):
+                    monitor.run_once(
+                        self.config, base, "15:30", dt.date(2026, 12, 23),
+                        fetchers={"sina": primary_fail, "tencent": backup_1530, "eastmoney": primary_fail},
+                    )
                 self.assertEqual(sent_payloads, [], "Normal 15:30 close check (outside buy-zone/MOS15) must send ZERO Bark pushes")
 
                 db_end = monitor.StockMonitorDB(db_path)

@@ -27,6 +27,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 from zoneinfo import ZoneInfo
@@ -52,13 +53,16 @@ SCHEDULE_TO_SLOT: dict[str, str] = {
     "30 7 * * 1-5": "15:30",
 }
 
-# Continuous intraday slots (including 14:30) use a strict 10-minute delay cap so late runs
-# never masquerade as on-time intraday snapshots. Lunch-break (12:00, 12:30) and post-close
-# (15:30) slots allow up to 20 minutes while staying safely clear of other slots.
-STATIONARY_SLOTS: frozenset[str] = frozenset({"12:00", "12:30", "15:30"})
+# Continuous intraday slots (including 14:30) allow up to 20 minutes to absorb occasional
+# GitHub Actions runner queue spikes while staying safely 10 minutes clear of adjacent 30m slots.
+# Lunch-break (12:00, 12:30) slots allow 25 minutes; post-close (15:30) allows 60 minutes.
+STATIONARY_SLOTS: frozenset[str] = frozenset({"12:00", "12:30"})
+CLOSE_SLOTS: frozenset[str] = frozenset({"15:30"})
 MAX_EARLY_SECONDS: int = 120
-INTRADAY_MAX_DELAY_SECONDS: int = 600
-STATIONARY_MAX_DELAY_SECONDS: int = 1200
+EARLY_ALIGN_BUFFER_SECONDS: int = 2
+INTRADAY_MAX_DELAY_SECONDS: int = 1200
+STATIONARY_MAX_DELAY_SECONDS: int = 1500
+CLOSE_MAX_DELAY_SECONDS: int = 3600
 
 RUNNER_STATE_FILENAME = "runner_state.json"
 MAX_AUDIT_ENTRIES = 200
@@ -101,11 +105,24 @@ def _parse_bool(value: Optional[str], default: bool = False) -> bool:
     return str(value).strip().lower() in ("1", "true", "yes", "y", "on")
 
 
+def _parse_int_env(raw: Optional[str], default: int, min_val: int, max_val: int) -> int:
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        val = int(str(raw).strip())
+    except ValueError:
+        return default
+    return max(min_val, min(max_val, val))
+
+
 def max_delay_for_slot(
     slot_hm: str,
     intraday_max_delay: int = INTRADAY_MAX_DELAY_SECONDS,
     stationary_max_delay: int = STATIONARY_MAX_DELAY_SECONDS,
+    close_max_delay: int = CLOSE_MAX_DELAY_SECONDS,
 ) -> int:
+    if slot_hm in CLOSE_SLOTS:
+        return close_max_delay
     if slot_hm in STATIONARY_SLOTS:
         return stationary_max_delay
     return intraday_max_delay
@@ -123,6 +140,7 @@ def resolve_trigger(
     max_early_seconds: int = MAX_EARLY_SECONDS,
     intraday_max_delay_seconds: int = INTRADAY_MAX_DELAY_SECONDS,
     stationary_max_delay_seconds: int = STATIONARY_MAX_DELAY_SECONDS,
+    close_max_delay_seconds: int = CLOSE_MAX_DELAY_SECONDS,
     calendar_checker: Optional[Callable[[dt.date, dt.datetime], trading_calendar.TradingDayResult]] = None,
 ) -> TriggerDecision:
     """Resolve trigger context into run/skip/error without guessing late/unknown slots."""
@@ -151,7 +169,9 @@ def resolve_trigger(
             trade_date.year, trade_date.month, trade_date.day, hour, minute, 0, tzinfo=BEIJING_TZ
         )
         delay_seconds = (actual_bj - scheduled_bj).total_seconds()
-        max_delay = max_delay_for_slot(slot_hm, intraday_max_delay_seconds, stationary_max_delay_seconds)
+        max_delay = max_delay_for_slot(
+            slot_hm, intraday_max_delay_seconds, stationary_max_delay_seconds, close_max_delay_seconds
+        )
 
         if trade_date.weekday() >= 5:
             return (
@@ -548,6 +568,8 @@ def execute_run(
     max_early_seconds: int = MAX_EARLY_SECONDS,
     intraday_max_delay_seconds: int = INTRADAY_MAX_DELAY_SECONDS,
     stationary_max_delay_seconds: int = STATIONARY_MAX_DELAY_SECONDS,
+    close_max_delay_seconds: int = CLOSE_MAX_DELAY_SECONDS,
+    sleep_fn: Optional[Callable[[float], None]] = None,
 ) -> dict[str, Any]:
     """Execute one GitHub Actions monitor invocation with full safety guardrails."""
     now_utc = now_utc or dt.datetime.now(UTC_TZ)
@@ -586,6 +608,7 @@ def execute_run(
         max_early_seconds=max_early_seconds,
         intraday_max_delay_seconds=intraday_max_delay_seconds,
         stationary_max_delay_seconds=stationary_max_delay_seconds,
+        close_max_delay_seconds=close_max_delay_seconds,
         calendar_checker=effective_calendar_checker,
     )
 
@@ -748,6 +771,22 @@ def execute_run(
             "detail": detail,
         }
 
+    # Early-arrival alignment: when pre-dispatched ahead of :00/:30 UTC spikes, wait cleanly
+    # until scheduled_bj + EARLY_ALIGN_BUFFER_SECONDS so intraday quotes never precede market open.
+    if decision.delay_seconds is not None and decision.delay_seconds < 0:
+        wait_seconds = min(
+            float(max_early_seconds + EARLY_ALIGN_BUFFER_SECONDS),
+            -decision.delay_seconds + EARLY_ALIGN_BUFFER_SECONDS,
+        )
+        LOGGER.info(
+            "提前到达时点 %s（早到 %.1fs），等待 %.1fs 至计划时间 +%ds 后执行抓数。",
+            decision.slot_hm,
+            -decision.delay_seconds,
+            wait_seconds,
+            EARLY_ALIGN_BUFFER_SECONDS,
+        )
+        (sleep_fn or time.sleep)(wait_seconds)
+
     # Live (or mocked-live) execution against real_db_path
     bark_cfg = config.get("bark", {})
     bark_enabled = os.environ.get(bark_cfg.get("enabled_env", "BARK_ENABLED"), "false").lower() == "true"
@@ -775,7 +814,10 @@ def execute_run(
 
     new_events = _new_events_since(real_db_path, prev_event_id)
     dual_source_failures = [
-        e for e in new_events if e["event_type"] == "source_notice" and "【双源均失败】" in e["message"]
+        e
+        for e in new_events
+        if e["event_type"] == "source_notice"
+        and ("【双源均失败】" in e["message"] or "【全源均失败】" in e["message"])
     ]
     bark_failures = list(bark_capture.failures)
 
@@ -1095,6 +1137,15 @@ def main(argv: Optional[list[str]] = None) -> int:
             force_rerun=_parse_bool(args.force_rerun, default=False),
             enforce_window=_parse_bool(args.enforce_window, default=False),
             run_id=args.run_id,
+            intraday_max_delay_seconds=_parse_int_env(
+                os.environ.get("INTRADAY_MAX_DELAY_SECONDS"), INTRADAY_MAX_DELAY_SECONDS, 60, 1740
+            ),
+            stationary_max_delay_seconds=_parse_int_env(
+                os.environ.get("STATIONARY_MAX_DELAY_SECONDS"), STATIONARY_MAX_DELAY_SECONDS, 60, 3600
+            ),
+            close_max_delay_seconds=_parse_int_env(
+                os.environ.get("CLOSE_MAX_DELAY_SECONDS"), CLOSE_MAX_DELAY_SECONDS, 60, 7200
+            ),
         )
         return int(result["exit_code"])
 

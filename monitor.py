@@ -19,6 +19,7 @@ import os
 import re
 import sqlite3
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -600,14 +601,25 @@ class StockMonitorDB:
         self.conn.close()
 
 
-def fetch_quote_eastmoney(stock: dict[str, Any], timeout: int = 8) -> QuoteResult:
-    """主数据源：东方财富公开行情接口（云端直连，未复权实时/收盘价与涨跌幅）。"""
+def fetch_quote_eastmoney(stock: dict[str, Any], timeout: int = 10) -> QuoteResult:
+    """备数据源（三源兜底）：东方财富公开行情接口（云端直连，未复权实时/收盘价与涨跌幅）。"""
     secid = stock["eastmoney_secid"]
     url = (
         f"https://push2.eastmoney.com/api/qt/stock/get?"
         f"secid={urllib.parse.quote(secid)}&fields=f43,f44,f45,f46,f57,f58,f60,f86,f170"
     )
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            ),
+            "Referer": "https://quote.eastmoney.com/",
+            "Accept": "application/json, text/plain, */*",
+            "Connection": "close",
+        },
+    )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
@@ -643,13 +655,17 @@ def fetch_quote_eastmoney(stock: dict[str, Any], timeout: int = 8) -> QuoteResul
         raise QuoteSourceError(f"eastmoney 抓取失败: {type(exc).__name__}: {exc}") from exc
 
 
-def fetch_quote_sina(stock: dict[str, Any], timeout: int = 8) -> QuoteResult:
-    """备数据源：新浪财经行情接口（云端直连，未复权实时/收盘价与涨跌幅）。"""
+def fetch_quote_sina(stock: dict[str, Any], timeout: int = 10) -> QuoteResult:
+    """主数据源：新浪财经行情接口（云端直连，未复权实时/收盘价与涨跌幅）。"""
     sym = stock["sina_symbol"]
     url = f"https://hq.sinajs.cn/list={urllib.parse.quote(sym)}"
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "Mozilla/5.0", "Referer": "https://finance.sina.com.cn"},
+        headers={
+            "User-Agent": "Mozilla/5.0",
+            "Referer": "https://finance.sina.com.cn",
+            "Connection": "close",
+        },
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -680,8 +696,63 @@ def fetch_quote_sina(stock: dict[str, Any], timeout: int = 8) -> QuoteResult:
         raise QuoteSourceError(f"sina 抓取失败: {type(exc).__name__}: {exc}") from exc
 
 
+def fetch_quote_tencent(stock: dict[str, Any], timeout: int = 10) -> QuoteResult:
+    """备数据源：腾讯行情接口（qt.gtimg.cn，云端海外直连稳定，未复权实时/收盘价与涨跌幅）。"""
+    sym = stock.get("tencent_symbol") or stock["sina_symbol"]
+    url = f"https://qt.gtimg.cn/q={urllib.parse.quote(sym)}"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0",
+            "Referer": "https://gu.qq.com/",
+            "Connection": "close",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("gbk", errors="replace")
+        m = re.search(r'"([^"]+)"', raw)
+        if not m:
+            raise QuoteSourceError("腾讯行情返回格式异常")
+        parts = m.group(1).split("~")
+        if len(parts) < 35:
+            raise QuoteSourceError("腾讯行情字段不足")
+        expected_digits = re.sub(r"\D", "", sym)
+        if expected_digits and parts[2].strip() != expected_digits:
+            raise QuoteSourceError(f"腾讯行情代码不匹配: {parts[2]!r} != {expected_digits!r}")
+        price = float(parts[3])
+        if price <= 0:
+            raise QuoteSourceError("腾讯行情当前价为 0")
+        prev_close = float(parts[4]) if parts[4].strip() not in ("", "0", "0.00") else None
+        low = float(parts[34]) if parts[34].strip() not in ("", "0", "0.00") else None
+        raw_pct = parts[32].strip()
+        if raw_pct not in ("", "-"):
+            change_pct: Optional[float] = round(float(raw_pct), 2)
+        else:
+            change_pct = compute_change_pct(price, prev_close)
+        ts_digits = re.sub(r"\D", "", parts[30])
+        if len(ts_digits) >= 14:
+            quote_time = (
+                f"{ts_digits[0:4]}-{ts_digits[4:6]}-{ts_digits[6:8]} "
+                f"{ts_digits[8:10]}:{ts_digits[10:12]}:{ts_digits[12:14]}"
+            )
+        else:
+            quote_time = dt.datetime.now(BEIJING_TZ).strftime("%Y-%m-%d %H:%M:%S")
+        return QuoteResult(
+            code=stock["code"],
+            price=price,
+            prev_close=prev_close,
+            intraday_low=low,
+            source="tencent",
+            quote_time=quote_time,
+            change_pct=change_pct,
+        )
+    except Exception as exc:
+        raise QuoteSourceError(f"tencent 抓取失败: {type(exc).__name__}: {exc}") from exc
+
+
 class DataSourceManager:
-    """主备行情切换管理器（含超时重试）：错误/超时/连续3次失败/恢复/切换原因全部显式报告。"""
+    """多源行情切换管理器（含退避重试）：错误/超时/连续3次失败/恢复/切换原因全部显式报告。"""
 
     def __init__(
         self,
@@ -689,20 +760,42 @@ class DataSourceManager:
         fetchers: Optional[dict[str, Callable[[dict[str, Any], int], QuoteResult]]] = None,
         primary: str = "eastmoney",
         backup: str = "sina",
-        timeout: int = 8,
+        fallback_sources: Optional[list[str]] = None,
+        timeout: int = 10,
         retries_per_source: int = 1,
+        retry_backoff_seconds: float = 1.5,
         fail_threshold: int = 3,
+        sleep_fn: Optional[Callable[[float], None]] = None,
     ) -> None:
         self.db = db
         self.fetchers = fetchers or {
             "eastmoney": fetch_quote_eastmoney,
             "sina": fetch_quote_sina,
+            "tencent": fetch_quote_tencent,
         }
         self.primary = primary
         self.backup = backup
         self.timeout = timeout
         self.retries_per_source = max(0, int(retries_per_source))
+        self.retry_backoff_seconds = max(0.0, float(retry_backoff_seconds))
         self.fail_threshold = fail_threshold
+        self.sleep_fn = sleep_fn
+
+        raw_chain: list[str] = [primary]
+        if fallback_sources:
+            raw_chain.extend(fallback_sources)
+        elif backup:
+            raw_chain.append(backup)
+        # Preserve order, deduplicate, and restrict to configured fetchers (supports custom test mocks)
+        ordered: list[str] = []
+        for name in raw_chain:
+            if name and name in self.fetchers and name not in ordered:
+                ordered.append(name)
+        if not ordered:
+            ordered = list(self.fetchers.keys())
+        self.source_chain: list[str] = ordered
+        self.primary = ordered[0]
+        self.backup = ordered[1] if len(ordered) > 1 else ordered[0]
 
     def _try_source(self, source_name: str, stock: dict[str, Any]) -> tuple[Optional[QuoteResult], list[str]]:
         errs: list[str] = []
@@ -712,47 +805,46 @@ class DataSourceManager:
                 return self.fetchers[source_name](stock, self.timeout), errs
             except Exception as exc:
                 errs.append(mask_secrets(f"第{i}次({type(exc).__name__}: {exc})"))
+                if i < attempts and self.retry_backoff_seconds > 0:
+                    (self.sleep_fn or time.sleep)(self.retry_backoff_seconds * i)
         return None, errs
 
     def fetch_with_failover(
         self, stock: dict[str, Any], now_str: str
     ) -> tuple[Optional[QuoteResult], list[str]]:
         notices: list[str] = []
+        failed_details: list[str] = []
 
-        # 1) 主源（含重试）
-        q, p_errs = self._try_source(self.primary, stock)
-        if q is not None:
-            prev_fail, _ = self.db.update_source_health(self.primary, True, None, now_str)
-            if prev_fail >= self.fail_threshold:
-                notices.append(f"【数据源恢复】主源 {self.primary} 已恢复正常（此前连续失败 {prev_fail} 次）")
-            if p_errs:
-                notices.append(
-                    f"【重试成功】{stock['code']} 主源 {self.primary} 经重试成功（此前错误：{'；'.join(p_errs)}）"
-                )
-            return q, notices
+        for idx, source_name in enumerate(self.source_chain):
+            q, errs = self._try_source(source_name, stock)
+            if q is not None:
+                prev_fail, _ = self.db.update_source_health(source_name, True, None, now_str)
+                if idx == 0:
+                    if prev_fail >= self.fail_threshold:
+                        notices.append(f"【数据源恢复】主源 {source_name} 已恢复正常（此前连续失败 {prev_fail} 次）")
+                    if errs:
+                        notices.append(
+                            f"【重试成功】{stock['code']} 主源 {source_name} 经重试成功（此前错误：{'；'.join(errs)}）"
+                        )
+                else:
+                    retry_hint = f"（备源重试后成功：{'；'.join(errs)}）" if errs else ""
+                    notices.append(
+                        f"【通道切换】{stock['code']} {'；'.join(failed_details)}，"
+                        f"已切换备源 {source_name} 成功取数{retry_hint}"
+                    )
+                    if prev_fail >= self.fail_threshold:
+                        notices.append(f"【数据源恢复】备源 {source_name} 已恢复正常")
+                return q, notices
 
-        primary_err_text = "；".join(p_errs)
-        _, new_fail = self.db.update_source_health(self.primary, False, primary_err_text, now_str)
-        if new_fail >= self.fail_threshold:
-            notices.append(f"【数据源异常】主源 {self.primary} 已连续失败 {new_fail} 次，原因：{primary_err_text}")
+            err_text = "；".join(errs)
+            _, new_fail = self.db.update_source_health(source_name, False, err_text, now_str)
+            role = "主源" if idx == 0 else "备源"
+            failed_details.append(f"{role} {source_name} 失败（{err_text}）")
+            if idx == 0 and new_fail >= self.fail_threshold:
+                notices.append(f"【数据源异常】主源 {source_name} 已连续失败 {new_fail} 次，原因：{err_text}")
 
-        # 2) 主源失败后切换备源（含重试），显式写明切换原因
-        bq, b_errs = self._try_source(self.backup, stock)
-        if bq is not None:
-            prev_b_fail, _ = self.db.update_source_health(self.backup, True, None, now_str)
-            notices.append(
-                f"【通道切换】{stock['code']} 主源 {self.primary} 失败（{primary_err_text}），已切换备源 {self.backup} 成功取数"
-            )
-            if prev_b_fail >= self.fail_threshold:
-                notices.append(f"【数据源恢复】备源 {self.backup} 已恢复正常")
-            return bq, notices
-
-        backup_err_text = "；".join(b_errs)
-        _, new_b_fail = self.db.update_source_health(self.backup, False, backup_err_text, now_str)
-        notices.append(
-            f"【双源均失败】{stock['code']} 主源 {self.primary}({primary_err_text}) 与备源 {self.backup}({backup_err_text}) 均不可用"
-            f"（备源连续失败 {new_b_fail} 次）"
-        )
+        label = "双源均失败" if len(self.source_chain) <= 2 else "全源均失败"
+        notices.append(f"【{label}】{stock['code']} {'；'.join(failed_details)}，全部数据源均不可用")
         return None, notices
 
 
@@ -1007,10 +1099,12 @@ def run_once(
             dsm = DataSourceManager(
                 db=db,
                 fetchers=fetchers,
-                primary=ds_cfg.get("primary", "eastmoney"),
-                backup=ds_cfg.get("backup", "sina"),
-                timeout=int(ds_cfg.get("timeout_seconds", 8)),
+                primary=ds_cfg.get("primary", "sina"),
+                backup=ds_cfg.get("backup", "tencent"),
+                fallback_sources=ds_cfg.get("fallback_sources"),
+                timeout=int(ds_cfg.get("timeout_seconds", 10)),
                 retries_per_source=int(ds_cfg.get("retries_per_source", 1)),
+                retry_backoff_seconds=float(ds_cfg.get("retry_backoff_seconds", 1.5)),
                 fail_threshold=int(ds_cfg.get("consecutive_failure_alert_threshold", 3)),
             )
             for stock in due:
